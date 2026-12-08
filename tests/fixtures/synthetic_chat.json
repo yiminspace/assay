@@ -1,0 +1,14 @@
+{
+  "model": "chat-demo-v1",
+  "messages": [
+    {
+      "role": "system",
+      "content": "You are a helpful support assistant.\nAlways answer concisely in plain text.\nEscalate billing disputes to human support immediately."
+    },
+    {
+      "role": "user",
+      "content": "I was charged twice on my invoice."
+    }
+  ],
+  "temperature": 0.2
+}
