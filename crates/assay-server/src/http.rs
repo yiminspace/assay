@@ -72,10 +72,20 @@ pub fn build_router(state: AppState) -> Router {
         .with_state(shared)
 }
 
+fn validate_loopback(addr: SocketAddr) -> Result<()> {
+    if !addr.ip().is_loopback() {
+        return Err(AssayError::Validation(format!(
+            "refusing to bind non-loopback address '{addr}'; Assay HTTP server is loopback-only"
+        )));
+    }
+    Ok(())
+}
+
 pub async fn serve(state: AppState, host: &str, port: u16) -> Result<SocketAddr> {
     let addr: SocketAddr = format!("{host}:{port}")
         .parse()
         .map_err(|e| AssayError::Validation(format!("invalid bind address: {e}")))?;
+    validate_loopback(addr)?;
     let listener = TcpListener::bind(addr).await?;
     let bound = listener.local_addr()?;
     let router = build_router(state);
@@ -91,6 +101,7 @@ pub async fn bind_and_spawn(
     let addr: SocketAddr = format!("{host}:{port}")
         .parse()
         .map_err(|e| AssayError::Validation(format!("invalid bind address: {e}")))?;
+    validate_loopback(addr)?;
     let listener = TcpListener::bind(addr).await?;
     let bound = listener.local_addr()?;
     let router = build_router(state);
@@ -116,7 +127,10 @@ async fn api_list_experiments(
 ) -> std::result::Result<Json<Value>, ApiErr> {
     let conv = q.conversation_id.as_deref().filter(|s| !s.is_empty());
     let items = state.store.list_experiments(conv, q.limit.unwrap_or(50))?;
-    Ok(Json(json!({ "experiments": items })))
+    Ok(Json(json!({
+        "experiments": items,
+        "translation_configured": state.config.translate.is_some()
+    })))
 }
 
 async fn api_get_experiment(
@@ -130,11 +144,16 @@ async fn api_get_experiment(
         let tx = state.events_tx.clone();
         let exp_id = id.clone();
         tokio::spawn(async move {
-            let _ = translate_experiment_now(&store, &tcfg, &exp_id, false).await;
-            let _ = tx.send(ServerEvent {
-                kind: "translation_updated".to_string(),
-                experiment_id: exp_id,
-            });
+            let changed = match translate_experiment_now(&store, &tcfg, &exp_id, false).await {
+                Ok(n) => n > 0,
+                Err(_) => true,
+            };
+            if changed {
+                let _ = tx.send(ServerEvent {
+                    kind: "translation_updated".to_string(),
+                    experiment_id: exp_id,
+                });
+            }
         });
     }
     Ok(Json(serde_json::to_value(detail)?))
@@ -162,11 +181,16 @@ async fn api_translate_experiment(
     let tx = state.events_tx.clone();
     let exp_id = id.clone();
     tokio::spawn(async move {
-        let _ = translate_experiment_now(&store, &tcfg, &exp_id, force).await;
-        let _ = tx.send(ServerEvent {
-            kind: "translation_updated".to_string(),
-            experiment_id: exp_id,
-        });
+        let changed = match translate_experiment_now(&store, &tcfg, &exp_id, force).await {
+            Ok(n) => n > 0,
+            Err(_) => true,
+        };
+        if changed {
+            let _ = tx.send(ServerEvent {
+                kind: "translation_updated".to_string(),
+                experiment_id: exp_id,
+            });
+        }
     });
     Ok(Json(json!({ "queued": queued, "experiment_id": id })))
 }
@@ -346,5 +370,17 @@ impl IntoResponse for ApiErr {
             _ => StatusCode::INTERNAL_SERVER_ERROR,
         };
         (code, Json(json!({ "error": self.0.to_string() }))).into_response()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_non_loopback_bind_addresses() {
+        assert!(validate_loopback("127.0.0.1:8080".parse().unwrap()).is_ok());
+        assert!(validate_loopback("[::1]:8080".parse().unwrap()).is_ok());
+        assert!(validate_loopback("0.0.0.0:8080".parse().unwrap()).is_err());
     }
 }

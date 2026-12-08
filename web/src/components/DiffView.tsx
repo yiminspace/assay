@@ -88,6 +88,7 @@ interface DiffViewProps {
   capabilities: HostCapabilities;
   isWide: boolean;
   bilingualWide: boolean;
+  translationConfigured: boolean;
   onToggleBilingualWide: () => void;
   onRetryTranslation: () => void;
   onOpenLink: (url: string) => void;
@@ -95,6 +96,7 @@ interface DiffViewProps {
     candidateId: string;
     hunk: DiffHunk;
     side: "before" | "after";
+    lang: "zh" | "en";
     selectedQuote?: string;
     body: string;
     mode: "context" | "copy";
@@ -109,6 +111,7 @@ export function DiffView({
   capabilities,
   isWide,
   bilingualWide,
+  translationConfigured,
   onToggleBilingualWide,
   onRetryTranslation,
   onOpenLink,
@@ -188,6 +191,7 @@ export function DiffView({
         candidateId: activeDiff.candidate_id,
         hunk,
         side: composerAnchor.side,
+        lang: composerAnchor.lang,
         selectedQuote: composerAnchor.selectedQuote,
         body: trimmed,
         mode: submitMode,
@@ -257,9 +261,14 @@ export function DiffView({
               {activeDiff.hunks.length} 处改动
             </span>
           )}
-          {activeDiff.pending_translations > 0 && (
+          {activeDiff.pending_translations > 0 && translationConfigured && (
             <span className="as-badge is-pending" data-testid="translation-pending-badge">
               翻译中 ({activeDiff.pending_translations})
+            </span>
+          )}
+          {activeDiff.pending_translations > 0 && !translationConfigured && (
+            <span className="as-badge" data-testid="translation-unconfigured-badge">
+              未配置翻译
             </span>
           )}
           {activeDiff.failed_translations > 0 && (

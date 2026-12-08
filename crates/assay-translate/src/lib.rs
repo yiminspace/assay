@@ -48,6 +48,11 @@ struct RowsEnvelope {
 }
 
 pub fn resolve_credential(cfg: &TranslateConfig) -> Result<String> {
+    let lock_dir = AssayPaths::resolve(None, None).data_dir;
+    resolve_credential_in(cfg, &lock_dir)
+}
+
+fn resolve_credential_in(cfg: &TranslateConfig, lock_dir: &Path) -> Result<String> {
     match cfg.auth.as_str() {
         "none" => Ok(String::new()),
         "env" => {
@@ -64,8 +69,9 @@ pub fn resolve_credential(cfg: &TranslateConfig) -> Result<String> {
             let argv = cfg.credential_command.as_ref().ok_or_else(|| {
                 AssayError::Config("translate.credential_command missing".to_string())
             })?;
-            // Serialize concurrent credential helper calls (e.g. keyring/token refresh locks)
-            let cred_lock_path = std::env::temp_dir().join("assay-translate-cred.lock");
+            // Serialize concurrent credential helper calls using a user-private lock in data_dir.
+            let _ = fs::create_dir_all(lock_dir);
+            let cred_lock_path = lock_dir.join(".translate-cred.lock");
             let cred_lock = OpenOptions::new()
                 .create(true)
                 .write(true)
@@ -326,10 +332,24 @@ async fn call_translate_llm(
 }
 
 pub async fn translate_rows(cfg: &TranslateConfig, rows: &[RowInput]) -> Result<Vec<RowOutput>> {
+    let lock_dir = AssayPaths::resolve(None, None).data_dir;
+    translate_rows_in(cfg, rows, &lock_dir).await
+}
+
+async fn translate_rows_in(
+    cfg: &TranslateConfig,
+    rows: &[RowInput],
+    lock_dir: &Path,
+) -> Result<Vec<RowOutput>> {
     if rows.is_empty() {
         return Ok(Vec::new());
     }
-    let token = resolve_credential(cfg)?;
+    let cfg_clone = cfg.clone();
+    let lock_dir_buf = lock_dir.to_path_buf();
+    let token =
+        tokio::task::spawn_blocking(move || resolve_credential_in(&cfg_clone, &lock_dir_buf))
+            .await
+            .map_err(|e| AssayError::Provider(format!("credential task failed: {e}")))??;
     let mut results = Vec::with_capacity(rows.len());
 
     for batch in chunk_rows(rows) {
@@ -410,22 +430,35 @@ pub async fn translate_experiment_now(
     experiment_id: &str,
     force_retry_failed: bool,
 ) -> Result<usize> {
-    let lock_path = store
+    let lock_dir = store
         .db_path()
         .parent()
         .unwrap_or_else(|| Path::new("."))
-        .join(format!(".translate-{experiment_id}.lock"));
-    if let Some(parent) = lock_path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    let lock_file = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(false)
-        .open(&lock_path)?;
-    if lock_file.try_lock_exclusive().is_err() {
+        .to_path_buf();
+    let lock_path = lock_dir.join(format!(".translate-{experiment_id}.lock"));
+    let acquired = tokio::task::spawn_blocking(move || -> Result<Option<fs::File>> {
+        if let Some(parent) = lock_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let lock_file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)?;
+        if force_retry_failed {
+            lock_file.lock_exclusive()?;
+            Ok(Some(lock_file))
+        } else if lock_file.try_lock_exclusive().is_ok() {
+            Ok(Some(lock_file))
+        } else {
+            Ok(None)
+        }
+    })
+    .await
+    .map_err(|e| AssayError::Provider(format!("translation lock task failed: {e}")))??;
+    let Some(_lock_guard) = acquired else {
         return Ok(0);
-    }
+    };
 
     let detail = store.get_experiment_detail(experiment_id)?;
     let mut unique: HashMap<String, RowInput> = HashMap::new();
@@ -452,7 +485,7 @@ pub async fn translate_experiment_now(
         return Ok(0);
     }
     let rows: Vec<RowInput> = unique.into_values().collect();
-    match translate_rows(cfg, &rows).await {
+    match translate_rows_in(cfg, &rows, &lock_dir).await {
         Ok(outputs) => {
             let now = now_iso();
             for (orig, out) in rows.iter().zip(outputs.iter()) {

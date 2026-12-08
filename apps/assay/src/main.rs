@@ -446,17 +446,24 @@ async fn handle_replay(
         &cmd.metadata,
     )?;
 
-    // Inject source default replay session header when configured and not overridden
+    // Inject source default replay session header when both session_header and default_replay_session_id are configured
     let mut replay_session_id: Option<String> = None;
     if let Some(sname) = source_name.as_deref()
         && let Some(prov) = config.sources.get(sname)
-        && let Some(sid) = &prov.default_replay_session_id
     {
-        replay_session_id = Some(sid.clone());
-        patch
-            .headers
-            .entry("x-bf-lh-session-id".to_string())
-            .or_insert_with(|| sid.clone());
+        if let Some(hdr) = prov.session_header.as_deref().filter(|s| !s.is_empty())
+            && let Some(existing) = patch.headers.get(hdr)
+        {
+            replay_session_id = Some(existing.clone());
+        } else if let Some(sid) = &prov.default_replay_session_id {
+            replay_session_id = Some(sid.clone());
+            if let Some(hdr) = prov.session_header.as_deref().filter(|s| !s.is_empty()) {
+                patch
+                    .headers
+                    .entry(hdr.to_string())
+                    .or_insert_with(|| sid.clone());
+            }
+        }
     }
 
     let target = resolve_target(
@@ -519,12 +526,16 @@ async fn handle_replay(
 
     let (cand_id, cand_label) = if has_patch {
         let cid = new_id("cand");
+        let mut persisted_patch = patch.clone();
+        persisted_patch
+            .headers
+            .retain(|k, _| !assay_core::is_sensitive_header_name(k));
         store.insert_candidate(&Candidate {
             id: cid.clone(),
             experiment_id: exp_id.clone(),
             label: "replay".to_string(),
             parent_id: None,
-            patch,
+            patch: persisted_patch,
             rationale: cmd.rationale.clone(),
             created_at: now.clone(),
         })?;
@@ -559,7 +570,12 @@ async fn handle_replay(
         batch_id: Some(new_id("batch")),
         parent_run_id: None,
         target_name: target.name,
-        model: baseline.model,
+        model: exec
+            .request_body
+            .get("model")
+            .and_then(Value::as_str)
+            .unwrap_or(&baseline.model)
+            .to_string(),
         status: exec.status,
         latency_ms: exec.latency_ms,
         observer_url,
@@ -762,17 +778,16 @@ async fn handle_run(cmd: RunCmd, config: &AssayConfig, store: &AssayStore) -> Re
     )?;
     let obs_source = target.observe_source.as_deref();
     let obs_profile = target.observe_profile.as_deref();
-    let replay_session_id = extra_headers
-        .get("x-bf-lh-session-id")
-        .cloned()
-        .or_else(|| {
-            obs_source
-                .and_then(|name| config.sources.get(name))
-                .and_then(|s| s.default_replay_session_id.clone())
-        });
-    if let Some(ref sid) = replay_session_id {
+    let obs_prov = obs_source.and_then(|name| config.sources.get(name));
+    let session_hdr = obs_prov
+        .and_then(|s| s.session_header.as_deref())
+        .filter(|s| !s.is_empty());
+    let replay_session_id = session_hdr
+        .and_then(|hdr| extra_headers.get(hdr).cloned())
+        .or_else(|| obs_prov.and_then(|s| s.default_replay_session_id.clone()));
+    if let (Some(hdr), Some(sid)) = (session_hdr, replay_session_id.as_ref()) {
         extra_headers
-            .entry("x-bf-lh-session-id".to_string())
+            .entry(hdr.to_string())
             .or_insert_with(|| sid.clone());
     }
     let observer_url = resolve_observer_url(
@@ -829,7 +844,12 @@ async fn handle_run(cmd: RunCmd, config: &AssayConfig, store: &AssayStore) -> Re
             batch_id: Some(batch_id.clone()),
             parent_run_id: None,
             target_name: target.name.clone(),
-            model: exp.baseline.model.clone(),
+            model: exec
+                .request_body
+                .get("model")
+                .and_then(Value::as_str)
+                .unwrap_or(&exp.baseline.model)
+                .to_string(),
             status: exec.status,
             latency_ms: exec.latency_ms,
             observer_url: exec.observer_url.or_else(|| observer_url.clone()),
@@ -852,6 +872,12 @@ async fn handle_run(cmd: RunCmd, config: &AssayConfig, store: &AssayStore) -> Re
 async fn handle_continue(cmd: ContinueCmd, config: &AssayConfig, store: &AssayStore) -> Result<()> {
     let exp = store.get_experiment(&cmd.experiment_id)?;
     let parent = store.get_run(&cmd.parent_run_id)?;
+    if parent.experiment_id != exp.id {
+        return Err(AssayError::Validation(format!(
+            "parent run '{}' belongs to experiment '{}', not '{}'",
+            parent.id, parent.experiment_id, exp.id
+        )));
+    }
     let tool_results: Value = serde_json::from_str(&fs::read_to_string(&cmd.tool_results)?)?;
     let context_patch: Option<Value> = match &cmd.context_patch {
         Some(p) => Some(serde_json::from_str(&fs::read_to_string(p)?)?),
@@ -890,12 +916,14 @@ async fn handle_continue(cmd: ContinueCmd, config: &AssayConfig, store: &AssaySt
 
     let obs_source = target.observe_source.as_deref();
     let obs_profile = target.observe_profile.as_deref();
-    let replay_session_id = obs_source
-        .and_then(|name| config.sources.get(name))
-        .and_then(|s| s.default_replay_session_id.clone());
+    let obs_prov = obs_source.and_then(|name| config.sources.get(name));
+    let session_hdr = obs_prov
+        .and_then(|s| s.session_header.as_deref())
+        .filter(|s| !s.is_empty());
+    let replay_session_id = obs_prov.and_then(|s| s.default_replay_session_id.clone());
     let mut cont_headers = BTreeMap::new();
-    if let Some(ref sid) = replay_session_id {
-        cont_headers.insert("x-bf-lh-session-id".to_string(), sid.clone());
+    if let (Some(hdr), Some(sid)) = (session_hdr, replay_session_id.as_ref()) {
+        cont_headers.insert(hdr.to_string(), sid.clone());
     }
     let observer_url = resolve_observer_url(
         config,

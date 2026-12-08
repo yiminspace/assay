@@ -470,14 +470,17 @@ impl McpServer {
             ));
         };
         let _ = queue_experiment_hunks(&self.store, eid, &tcfg.model, force);
-        let translated = translate_experiment_now(&self.store, &tcfg, eid, force).await;
+        let store = self.store.clone();
+        let exp_id = eid.to_string();
+        tokio::spawn(async move {
+            let _ = translate_experiment_now(&store, &tcfg, &exp_id, force).await;
+        });
         let detail = compact_detail_for_mcp(self.store.get_experiment_detail(eid)?);
-        let err_msg = translated.as_ref().err().map(ToString::to_string);
         Ok(json!({
-            "content": [{ "type": "text", "text": format!("Retried translation for {eid}") }],
+            "content": [{ "type": "text", "text": format!("Queued translation retry for {eid}") }],
             "structuredContent": {
                 "detail": detail,
-                "error": err_msg
+                "translation_configured": true
             }
         }))
     }

@@ -27,6 +27,23 @@ pub fn now_iso() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
+pub fn is_sensitive_header_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "authorization"
+            | "proxy-authorization"
+            | "x-api-key"
+            | "api-key"
+            | "x-auth-token"
+            | "cookie"
+            | "set-cookie"
+    ) || lower.ends_with("-token")
+        || lower.ends_with("-secret")
+        || lower.ends_with("-api-key")
+        || lower.ends_with("-key")
+}
+
 pub fn redact_secrets(input: &str, secrets: &[String]) -> String {
     let mut out = input.to_string();
     for secret in secrets {
@@ -35,4 +52,26 @@ pub fn redact_secrets(input: &str, secrets: &[String]) -> String {
         }
     }
     out
+}
+
+pub fn redact_json_secrets(val: &mut serde_json::Value, secrets: &[String]) {
+    if secrets.iter().all(|s| s.len() < 6) {
+        return;
+    }
+    match val {
+        serde_json::Value::String(s) => {
+            *s = redact_secrets(s, secrets);
+        }
+        serde_json::Value::Array(arr) => {
+            for item in arr {
+                redact_json_secrets(item, secrets);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for v in map.values_mut() {
+                redact_json_secrets(v, secrets);
+            }
+        }
+        _ => {}
+    }
 }

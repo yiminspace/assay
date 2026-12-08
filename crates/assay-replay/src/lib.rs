@@ -405,7 +405,19 @@ pub async fn execute_replay(
         .build()
         .map_err(|e| AssayError::Http(e.to_string()))?;
 
-    let secrets: Vec<String> = target.api_key.iter().cloned().collect();
+    let mut secrets: Vec<String> = target.api_key.iter().cloned().collect();
+    for (k, v) in target.headers.iter().chain(req.headers.iter()) {
+        if assay_core::is_sensitive_header_name(k) && !v.is_empty() {
+            secrets.push(v.clone());
+            if let Some(stripped) = v
+                .strip_prefix("Bearer ")
+                .or_else(|| v.strip_prefix("bearer "))
+                && !stripped.trim().is_empty()
+            {
+                secrets.push(stripped.trim().to_string());
+            }
+        }
+    }
     let max_attempts = options.retries.max(1);
     let mut last_error: Option<String> = None;
     let mut last_status_code: Option<u16> = None;
@@ -431,18 +443,55 @@ pub async fn execute_replay(
                 let code = resp.status().as_u16();
                 last_status_code = Some(code);
                 let ok = resp.status().is_success();
-                let parsed = if options.stream && ok {
-                    consume_sse_response(resp, req.api_kind).await
+                let mut stream_err: Option<String> = None;
+                let mut parsed = if options.stream && ok {
+                    match consume_sse_response(resp, req.api_kind).await {
+                        Ok(val) => val,
+                        Err((partial, err_msg)) => {
+                            stream_err = Some(redact_secrets(&err_msg, &secrets));
+                            partial
+                        }
+                    }
                 } else {
                     match resp.text().await {
                         Ok(txt) => {
                             serde_json::from_str(&txt).unwrap_or_else(|_| json!({"raw": txt}))
                         }
-                        Err(e) => json!({"error": redact_secrets(&e.to_string(), &secrets)}),
+                        Err(e) => {
+                            let msg = redact_secrets(&e.to_string(), &secrets);
+                            stream_err = Some(msg.clone());
+                            json!({"error": msg})
+                        }
                     }
                 };
+                assay_core::redact_json_secrets(&mut parsed, &secrets);
                 last_resp_body = parsed;
-                if ok {
+
+                let response_level_err = stream_err.or_else(|| {
+                    if !ok {
+                        return None;
+                    }
+                    let resp_status = last_resp_body
+                        .get("status")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let err_obj = last_resp_body.get("error").filter(|v| !v.is_null());
+                    if resp_status == "failed" || err_obj.is_some() {
+                        let detail = err_obj
+                            .and_then(|e| {
+                                e.get("message")
+                                    .and_then(Value::as_str)
+                                    .map(ToString::to_string)
+                                    .or_else(|| Some(e.to_string()))
+                            })
+                            .unwrap_or_else(|| format!("response status={resp_status}"));
+                        Some(redact_secrets(&detail, &secrets))
+                    } else {
+                        None
+                    }
+                });
+
+                if ok && response_level_err.is_none() {
                     let latency_ms = started.elapsed().as_millis() as u64;
                     let summary = extract_response_summary(&last_resp_body, req.api_kind);
                     let assertions =
@@ -465,17 +514,19 @@ pub async fn execute_replay(
                         observer_url: None,
                     });
                 }
-                last_error = Some(format!(
-                    "HTTP {code}: {}",
-                    redact_secrets(
-                        &last_resp_body
-                            .to_string()
-                            .chars()
-                            .take(400)
-                            .collect::<String>(),
-                        &secrets
-                    )
-                ));
+                last_error = response_level_err.or_else(|| {
+                    Some(format!(
+                        "HTTP {code}: {}",
+                        redact_secrets(
+                            &last_resp_body
+                                .to_string()
+                                .chars()
+                                .take(400)
+                                .collect::<String>(),
+                            &secrets
+                        )
+                    ))
+                });
             }
             Err(err) => {
                 last_error = Some(redact_secrets(&err.to_string(), &secrets));
@@ -488,7 +539,7 @@ pub async fn execute_replay(
     }
 
     let latency_ms = started.elapsed().as_millis() as u64;
-    let summary = ResponseSummary::default();
+    let summary = extract_response_summary(&last_resp_body, req.api_kind);
     let assertions = evaluate_assertions(&options.assertions, false, &summary, &last_resp_body);
     Ok(ReplayExecution {
         status: "error".to_string(),
@@ -504,119 +555,234 @@ pub async fn execute_replay(
     })
 }
 
-async fn consume_sse_response(resp: reqwest::Response, kind: ApiKind) -> Value {
+async fn consume_sse_response(
+    resp: reqwest::Response,
+    kind: ApiKind,
+) -> std::result::Result<Value, (Value, String)> {
     let mut stream = resp.bytes_stream();
-    let mut buffer = String::new();
+    let mut raw_buf: Vec<u8> = Vec::new();
     let mut final_response: Option<Value> = None;
     let mut delta_text = String::new();
+    let mut responses_output_items: Vec<Value> = Vec::new();
+    let mut responses_fn_calls: BTreeMap<usize, (String, String, String)> = BTreeMap::new();
     let mut chat_tool_calls: BTreeMap<usize, (String, String, String)> = BTreeMap::new();
     let mut resp_id: Option<String> = None;
+    let mut stream_err: Option<String> = None;
+    let mut explicit_error: Option<String> = None;
 
-    while let Some(chunk) = stream.next().await {
-        let Ok(bytes) = chunk else {
-            break;
+    let process_line = |line: &str,
+                        final_response: &mut Option<Value>,
+                        delta_text: &mut String,
+                        responses_output_items: &mut Vec<Value>,
+                        responses_fn_calls: &mut BTreeMap<usize, (String, String, String)>,
+                        chat_tool_calls: &mut BTreeMap<usize, (String, String, String)>,
+                        resp_id: &mut Option<String>,
+                        explicit_error: &mut Option<String>| {
+        let Some(data) = line.strip_prefix("data:") else {
+            return;
         };
-        buffer.push_str(&String::from_utf8_lossy(&bytes));
-        while let Some(pos) = buffer.find('\n') {
-            let line = buffer[..pos].trim_end_matches('\r').to_string();
-            buffer.drain(..=pos);
-            let Some(data) = line.strip_prefix("data:") else {
-                continue;
-            };
-            let trimmed = data.trim();
-            if trimmed.is_empty() || trimmed == "[DONE]" {
-                continue;
-            }
-            let Ok(ev) = serde_json::from_str::<Value>(trimmed) else {
-                continue;
-            };
-            if let Some(id) = ev.get("id").and_then(Value::as_str) {
-                resp_id = Some(id.to_string());
-            }
-            match kind {
-                ApiKind::Responses => {
-                    if let Some(r) = ev.get("response")
-                        && matches!(
-                            ev.get("type").and_then(Value::as_str),
-                            Some("response.completed" | "response.incomplete" | "response.failed")
-                        )
-                    {
-                        final_response = Some(r.clone());
-                    }
-                    if ev.get("type").and_then(Value::as_str) == Some("response.output_text.delta")
-                        && let Some(d) = ev.get("delta").and_then(Value::as_str)
-                    {
-                        delta_text.push_str(d);
-                    }
+        let trimmed = data.trim();
+        if trimmed.is_empty() || trimmed == "[DONE]" {
+            return;
+        }
+        let Ok(ev) = serde_json::from_str::<Value>(trimmed) else {
+            return;
+        };
+        if let Some(id) = ev.get("id").and_then(Value::as_str) {
+            *resp_id = Some(id.to_string());
+        }
+        if ev.get("type").and_then(Value::as_str) == Some("error") {
+            let msg = ev
+                .pointer("/error/message")
+                .or_else(|| ev.get("message"))
+                .and_then(Value::as_str)
+                .map(ToString::to_string)
+                .unwrap_or_else(|| ev.to_string());
+            *explicit_error = Some(msg);
+        }
+        match kind {
+            ApiKind::Responses => {
+                let ev_type = ev.get("type").and_then(Value::as_str).unwrap_or_default();
+                if let Some(r) = ev.get("response")
+                    && matches!(
+                        ev_type,
+                        "response.completed" | "response.incomplete" | "response.failed"
+                    )
+                {
+                    *final_response = Some(r.clone());
                 }
-                ApiKind::Chat => {
-                    if let Some(delta) = ev.pointer("/choices/0/delta") {
-                        if let Some(c) = delta.get("content").and_then(Value::as_str) {
-                            delta_text.push_str(c);
-                        }
-                        if let Some(tcs) = delta.get("tool_calls").and_then(Value::as_array) {
-                            for tc in tcs {
-                                let idx =
-                                    tc.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
-                                let entry = chat_tool_calls.entry(idx).or_default();
-                                if let Some(id) = tc.get("id").and_then(Value::as_str) {
-                                    entry.0 = id.to_string();
-                                }
-                                if let Some(name) =
-                                    tc.pointer("/function/name").and_then(Value::as_str)
-                                {
-                                    entry.1.push_str(name);
-                                }
-                                if let Some(args) =
-                                    tc.pointer("/function/arguments").and_then(Value::as_str)
-                                {
-                                    entry.2.push_str(args);
-                                }
+                if ev_type == "response.output_text.delta"
+                    && let Some(d) = ev.get("delta").and_then(Value::as_str)
+                {
+                    delta_text.push_str(d);
+                } else if ev_type == "response.output_item.added"
+                    && let Some(item) = ev.get("item")
+                    && item.get("type").and_then(Value::as_str) == Some("function_call")
+                {
+                    let idx = ev.get("output_index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                    let entry = responses_fn_calls.entry(idx).or_default();
+                    if let Some(cid) = item
+                        .get("call_id")
+                        .or_else(|| item.get("id"))
+                        .and_then(Value::as_str)
+                    {
+                        entry.0 = cid.to_string();
+                    }
+                    if let Some(name) = item.get("name").and_then(Value::as_str) {
+                        entry.1 = name.to_string();
+                    }
+                    if let Some(args) = item.get("arguments").and_then(Value::as_str)
+                        && !args.is_empty()
+                    {
+                        entry.2 = args.to_string();
+                    }
+                } else if ev_type == "response.function_call_arguments.delta"
+                    && let Some(d) = ev.get("delta").and_then(Value::as_str)
+                {
+                    let idx = ev.get("output_index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                    responses_fn_calls.entry(idx).or_default().2.push_str(d);
+                } else if ev_type == "response.output_item.done"
+                    && let Some(item) = ev.get("item")
+                {
+                    responses_output_items.push(item.clone());
+                }
+            }
+            ApiKind::Chat => {
+                if let Some(delta) = ev.pointer("/choices/0/delta") {
+                    if let Some(c) = delta.get("content").and_then(Value::as_str) {
+                        delta_text.push_str(c);
+                    }
+                    if let Some(tcs) = delta.get("tool_calls").and_then(Value::as_array) {
+                        for tc in tcs {
+                            let idx = tc.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                            let entry = chat_tool_calls.entry(idx).or_default();
+                            if let Some(id) = tc.get("id").and_then(Value::as_str) {
+                                entry.0 = id.to_string();
+                            }
+                            if let Some(name) = tc.pointer("/function/name").and_then(Value::as_str)
+                            {
+                                entry.1.push_str(name);
+                            }
+                            if let Some(args) =
+                                tc.pointer("/function/arguments").and_then(Value::as_str)
+                            {
+                                entry.2.push_str(args);
                             }
                         }
                     }
                 }
             }
         }
-    }
+    };
 
-    if let Some(r) = final_response {
-        return r;
-    }
-
-    match kind {
-        ApiKind::Responses => json!({
-            "id": resp_id,
-            "status": "completed",
-            "output_text": delta_text,
-            "output": []
-        }),
-        ApiKind::Chat => {
-            let mut msg = Map::new();
-            msg.insert("role".into(), Value::String("assistant".into()));
-            msg.insert("content".into(), Value::String(delta_text));
-            if !chat_tool_calls.is_empty() {
-                let calls: Vec<Value> = chat_tool_calls
-                    .into_values()
-                    .map(|(id, name, arguments)| {
-                        json!({
-                            "id": id,
-                            "type": "function",
-                            "function": { "name": name, "arguments": arguments }
-                        })
-                    })
-                    .collect();
-                msg.insert("tool_calls".into(), Value::Array(calls));
+    while let Some(chunk) = stream.next().await {
+        match chunk {
+            Ok(bytes) => {
+                raw_buf.extend_from_slice(&bytes);
+                while let Some(pos) = raw_buf.iter().position(|&b| b == b'\n') {
+                    let mut line_bytes = raw_buf.drain(..=pos).collect::<Vec<u8>>();
+                    line_bytes.pop(); // drop '\n'
+                    if line_bytes.last() == Some(&b'\r') {
+                        line_bytes.pop();
+                    }
+                    let line = String::from_utf8(line_bytes)
+                        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+                    process_line(
+                        &line,
+                        &mut final_response,
+                        &mut delta_text,
+                        &mut responses_output_items,
+                        &mut responses_fn_calls,
+                        &mut chat_tool_calls,
+                        &mut resp_id,
+                        &mut explicit_error,
+                    );
+                }
             }
-            json!({
-                "id": resp_id,
-                "choices": [{
-                    "index": 0,
-                    "finish_reason": "stop",
-                    "message": Value::Object(msg)
-                }]
-            })
+            Err(e) => {
+                stream_err = Some(format!("SSE stream interrupted: {e}"));
+                break;
+            }
         }
+    }
+
+    if !raw_buf.is_empty() {
+        if raw_buf.last() == Some(&b'\r') {
+            raw_buf.pop();
+        }
+        let tail = String::from_utf8(raw_buf)
+            .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+        process_line(
+            &tail,
+            &mut final_response,
+            &mut delta_text,
+            &mut responses_output_items,
+            &mut responses_fn_calls,
+            &mut chat_tool_calls,
+            &mut resp_id,
+            &mut explicit_error,
+        );
+    }
+
+    let assembled = if let Some(r) = final_response {
+        r
+    } else {
+        match kind {
+            ApiKind::Responses => {
+                let mut output = responses_output_items;
+                if output.is_empty() && !responses_fn_calls.is_empty() {
+                    output = responses_fn_calls
+                        .into_values()
+                        .map(|(call_id, name, arguments)| {
+                            json!({
+                                "type": "function_call",
+                                "call_id": call_id,
+                                "name": name,
+                                "arguments": arguments
+                            })
+                        })
+                        .collect();
+                }
+                json!({
+                    "id": resp_id,
+                    "status": if stream_err.is_some() || explicit_error.is_some() { "failed" } else { "completed" },
+                    "output_text": delta_text,
+                    "output": output
+                })
+            }
+            ApiKind::Chat => {
+                let mut msg = Map::new();
+                msg.insert("role".into(), Value::String("assistant".into()));
+                msg.insert("content".into(), Value::String(delta_text));
+                if !chat_tool_calls.is_empty() {
+                    let calls: Vec<Value> = chat_tool_calls
+                        .into_values()
+                        .map(|(id, name, arguments)| {
+                            json!({
+                                "id": id,
+                                "type": "function",
+                                "function": { "name": name, "arguments": arguments }
+                            })
+                        })
+                        .collect();
+                    msg.insert("tool_calls".into(), Value::Array(calls));
+                }
+                json!({
+                    "id": resp_id,
+                    "choices": [{
+                        "index": 0,
+                        "finish_reason": if stream_err.is_some() || explicit_error.is_some() { "error" } else { "stop" },
+                        "message": Value::Object(msg)
+                    }]
+                })
+            }
+        }
+    };
+
+    if let Some(err) = stream_err.or(explicit_error) {
+        Err((assembled, err))
+    } else {
+        Ok(assembled)
     }
 }
 
@@ -749,5 +915,195 @@ mod tests {
         let exec = execute_replay(&req, &target, &opts).await.unwrap();
         assert_eq!(exec.status, "passed");
         assert_eq!(exec.summary.tool_calls[0].name, "check_status");
+    }
+
+    #[tokio::test]
+    async fn sse_preserves_multibyte_utf8_and_propagates_response_failed_and_redacts_secrets() {
+        use axum::body::Body;
+        use axum::http::Response;
+
+        let app = Router::new()
+            .route(
+                "/utf8/v1/responses",
+                post(|| async move {
+                    // Split a 3-byte Chinese character ("中" = E4 B8 AD) across two chunks!
+                    let full = format!(
+                        "data: {}\n\ndata: {}\n\n",
+                        json!({"type": "response.output_text.delta", "delta": "你好，中文测试！"}),
+                        json!({"type": "response.output_item.done", "item": {"type": "function_call", "call_id": "c1", "name": "ping", "arguments": "{}"}})
+                    );
+                    let raw = full.into_bytes();
+                    let split_at = raw.windows(3).position(|w| w == "中".as_bytes()).unwrap() + 1;
+                    let chunk1 = raw[..split_at].to_vec();
+                    let chunk2 = raw[split_at..].to_vec();
+                    let stream = futures_util::stream::iter(vec![
+                        Ok::<Vec<u8>, std::io::Error>(chunk1),
+                        Ok::<Vec<u8>, std::io::Error>(chunk2),
+                    ]);
+                    Response::builder()
+                        .header("content-type", "text/event-stream")
+                        .body(Body::from_stream(stream))
+                        .unwrap()
+                }),
+            )
+            .route(
+                "/failed/v1/responses",
+                post(|| async move {
+                    let payload = format!(
+                        "data: {}\n\n",
+                        json!({
+                            "type": "response.failed",
+                            "response": {
+                                "id": "resp_bad",
+                                "status": "failed",
+                                "error": {"message": "upstream rejected Bearer super-secret-token-999"}
+                            }
+                        })
+                    );
+                    Response::builder()
+                        .header("content-type", "text/event-stream")
+                        .body(Body::from(payload))
+                        .unwrap()
+                }),
+            )
+            .route(
+                "/disconnect/v1/responses",
+                post(|| async move {
+                    let partial = format!(
+                        "data: {}\n\n",
+                        json!({"type": "response.output_text.delta", "delta": "partial"})
+                    );
+                    let stream = futures_util::stream::unfold(0u8, move |step| {
+                        let partial = partial.clone();
+                        async move {
+                            match step {
+                                0 => Some((Ok::<Vec<u8>, std::io::Error>(partial.into_bytes()), 1)),
+                                1 => {
+                                    tokio::time::sleep(Duration::from_millis(20)).await;
+                                    Some((
+                                        Err(std::io::Error::new(
+                                            std::io::ErrorKind::UnexpectedEof,
+                                            "connection reset mid-stream",
+                                        )),
+                                        2,
+                                    ))
+                                }
+                                _ => None,
+                            }
+                        }
+                    });
+                    Response::builder()
+                        .header("content-type", "text/event-stream")
+                        .body(Body::from_stream(stream))
+                        .unwrap()
+                }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let req = CanonicalRequest {
+            api_kind: ApiKind::Responses,
+            model: "gpt-test".into(),
+            body: json!({"model": "gpt-test", "input": [{"role": "user", "content": "hi"}]}),
+            headers: BTreeMap::new(),
+            source_ref: None,
+            source_kind: None,
+        };
+
+        // 1. Multi-byte UTF-8 split across chunks + streamed function_call preserved
+        let target_utf8 = ResolvedTarget {
+            name: "utf8".into(),
+            base_url: format!("http://{addr}/utf8"),
+            api_key: None,
+            headers: BTreeMap::new(),
+            timeout_seconds: 10,
+            observe_source: None,
+            observe_profile: None,
+        };
+        let exec = execute_replay(
+            &req,
+            &target_utf8,
+            &ReplayOptions {
+                stream: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(exec.status, "passed");
+        assert_eq!(exec.summary.text, "你好，中文测试！");
+        assert!(!exec.summary.text.contains('\u{FFFD}'));
+        assert_eq!(exec.summary.tool_calls.len(), 1);
+        assert_eq!(exec.summary.tool_calls[0].name, "ping");
+
+        // 2. response.failed marks execution as error and redacts sensitive header values
+        let mut hdrs = BTreeMap::new();
+        hdrs.insert(
+            "Authorization".to_string(),
+            "Bearer super-secret-token-999".to_string(),
+        );
+        let target_fail = ResolvedTarget {
+            name: "fail".into(),
+            base_url: format!("http://{addr}/failed"),
+            api_key: None,
+            headers: hdrs,
+            timeout_seconds: 10,
+            observe_source: None,
+            observe_profile: None,
+        };
+        let fail_exec = execute_replay(
+            &req,
+            &target_fail,
+            &ReplayOptions {
+                stream: true,
+                retries: 1,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(fail_exec.status, "error");
+        let err_str = fail_exec.error.unwrap_or_default();
+        assert!(err_str.contains("[REDACTED]"));
+        assert!(!err_str.contains("super-secret-token-999"));
+        assert!(
+            !fail_exec
+                .response_body
+                .to_string()
+                .contains("super-secret-token-999")
+        );
+
+        // 3. Mid-stream disconnect must surface as status="error" rather than "passed"
+        let target_disc = ResolvedTarget {
+            name: "disc".into(),
+            base_url: format!("http://{addr}/disconnect"),
+            api_key: None,
+            headers: BTreeMap::new(),
+            timeout_seconds: 10,
+            observe_source: None,
+            observe_profile: None,
+        };
+        let disc_exec = execute_replay(
+            &req,
+            &target_disc,
+            &ReplayOptions {
+                stream: true,
+                retries: 1,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(disc_exec.status, "error");
+        assert!(
+            disc_exec
+                .error
+                .unwrap_or_default()
+                .contains("SSE stream interrupted")
+        );
     }
 }

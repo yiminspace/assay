@@ -156,10 +156,23 @@ impl AssayStore {
         }
         let store = Self { db_path };
         let conn = store.conn()?;
+        conn.pragma_update(None, "journal_mode", "WAL")
+            .map_err(sql_err)?;
         conn.execute_batch(SCHEMA_SQL).map_err(sql_err)?;
         // Idempotent migration for existing databases created before scenario_label/batch_id
-        let _ = conn.execute("ALTER TABLE runs ADD COLUMN scenario_label TEXT", []);
-        let _ = conn.execute("ALTER TABLE runs ADD COLUMN batch_id TEXT", []);
+        for stmt in [
+            "ALTER TABLE runs ADD COLUMN scenario_label TEXT",
+            "ALTER TABLE runs ADD COLUMN batch_id TEXT",
+        ] {
+            if let Err(err) = conn.execute(stmt, [])
+                && !err
+                    .to_string()
+                    .to_lowercase()
+                    .contains("duplicate column name")
+            {
+                return Err(sql_err(err));
+            }
+        }
         Ok(store)
     }
 
@@ -170,8 +183,6 @@ impl AssayStore {
     fn conn(&self) -> Result<Connection> {
         let conn = Connection::open(&self.db_path).map_err(sql_err)?;
         conn.busy_timeout(Duration::from_secs(5)).map_err(sql_err)?;
-        conn.pragma_update(None, "journal_mode", "WAL")
-            .map_err(sql_err)?;
         conn.pragma_update(None, "foreign_keys", "ON")
             .map_err(sql_err)?;
         Ok(conn)
@@ -508,6 +519,31 @@ impl AssayStore {
         Ok(())
     }
 
+    fn decode_run_row(r: RunRow) -> Result<RunRecord> {
+        Ok(RunRecord {
+            id: r.id,
+            experiment_id: r.experiment_id,
+            candidate_id: r.candidate_id,
+            candidate_label: r.candidate_label,
+            scenario_id: r.scenario_id,
+            scenario_label: r.scenario_label,
+            batch_id: r.batch_id,
+            parent_run_id: r.parent_run_id,
+            target_name: r.target_name,
+            model: r.model,
+            status: r.status,
+            latency_ms: r.latency_ms.max(0) as u64,
+            observer_url: r.observer_url,
+            rationale: r.rationale,
+            summary: serde_json::from_str::<ResponseSummary>(&r.summary_json)?,
+            assertions: serde_json::from_str::<Vec<AssertionOutcome>>(&r.assertions_json)?,
+            error: r.error,
+            request_json: serde_json::from_str(&r.request_json)?,
+            response_json: serde_json::from_str(&r.response_json)?,
+            created_at: r.created_at,
+        })
+    }
+
     pub fn list_runs(&self, experiment_id: &str) -> Result<Vec<RunRecord>> {
         let conn = self.conn()?;
         let mut stmt = conn
@@ -523,29 +559,27 @@ impl AssayStore {
             .map_err(sql_err)?;
         let mut out = Vec::new();
         for row in rows {
-            let r = row.map_err(sql_err)?;
-            out.push(RunRecord {
-                id: r.id,
-                experiment_id: r.experiment_id,
-                candidate_id: r.candidate_id,
-                candidate_label: r.candidate_label,
-                scenario_id: r.scenario_id,
-                scenario_label: r.scenario_label,
-                batch_id: r.batch_id,
-                parent_run_id: r.parent_run_id,
-                target_name: r.target_name,
-                model: r.model,
-                status: r.status,
-                latency_ms: r.latency_ms.max(0) as u64,
-                observer_url: r.observer_url,
-                rationale: r.rationale,
-                summary: serde_json::from_str::<ResponseSummary>(&r.summary_json)?,
-                assertions: serde_json::from_str::<Vec<AssertionOutcome>>(&r.assertions_json)?,
-                error: r.error,
-                request_json: serde_json::from_str(&r.request_json)?,
-                response_json: serde_json::from_str(&r.response_json)?,
-                created_at: r.created_at,
-            });
+            out.push(Self::decode_run_row(row.map_err(sql_err)?)?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_child_runs(&self, parent_run_id: &str) -> Result<Vec<RunRecord>> {
+        let conn = self.conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, experiment_id, candidate_id, candidate_label, scenario_id, scenario_label,
+                        batch_id, parent_run_id, target_name, model, status, latency_ms, observer_url,
+                        rationale, summary_json, assertions_json, error, request_json, response_json, created_at
+                 FROM runs WHERE parent_run_id = ?1 ORDER BY created_at ASC",
+            )
+            .map_err(sql_err)?;
+        let rows = stmt
+            .query_map(params![parent_run_id], map_run_row)
+            .map_err(sql_err)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(Self::decode_run_row(row.map_err(sql_err)?)?);
         }
         Ok(out)
     }
@@ -555,12 +589,7 @@ impl AssayStore {
         let exp = self.get_experiment(&run.experiment_id)?;
         let messages =
             extract_run_messages(&run.request_json, &run.response_json, exp.baseline.api_kind);
-        let all_runs = self.list_runs(&run.experiment_id)?;
-        let mut continuations: Vec<RunRecord> = all_runs
-            .into_iter()
-            .filter(|r| r.parent_run_id.as_deref() == Some(run_id))
-            .collect();
-        continuations.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+        let continuations = self.list_child_runs(run_id)?;
         Ok(RunDetail {
             run,
             messages,
@@ -570,21 +599,21 @@ impl AssayStore {
 
     pub fn get_run(&self, run_id: &str) -> Result<RunRecord> {
         let conn = self.conn()?;
-        let exp_id: Option<String> = conn
+        let row: Option<RunRow> = conn
             .query_row(
-                "SELECT experiment_id FROM runs WHERE id = ?1",
+                "SELECT id, experiment_id, candidate_id, candidate_label, scenario_id, scenario_label,
+                        batch_id, parent_run_id, target_name, model, status, latency_ms, observer_url,
+                        rationale, summary_json, assertions_json, error, request_json, response_json, created_at
+                 FROM runs WHERE id = ?1",
                 params![run_id],
-                |r| r.get(0),
+                map_run_row,
             )
             .optional()
             .map_err(sql_err)?;
-        let Some(exp_id) = exp_id else {
+        let Some(row) = row else {
             return Err(AssayError::NotFound(format!("run '{run_id}' not found")));
         };
-        self.list_runs(&exp_id)?
-            .into_iter()
-            .find(|r| r.id == run_id)
-            .ok_or_else(|| AssayError::NotFound(format!("run '{run_id}' not found")))
+        Self::decode_run_row(row)
     }
 
     pub fn upsert_translation(&self, entry: &TranslationEntry) -> Result<()> {

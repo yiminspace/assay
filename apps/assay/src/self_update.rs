@@ -1,5 +1,6 @@
 use std::fs::{self, OpenOptions};
 use std::io::Write;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -96,6 +97,36 @@ pub fn run_self_update(args: &SelfUpdateArgs) -> Result<()> {
         return Ok(());
     }
 
+    if !args.force && target.is_file() {
+        let head_sha = Command::new("git")
+            .args(["rev-parse", "--short", "HEAD"])
+            .current_dir(&source)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .filter(|s| !s.is_empty());
+        let installed_ver = Command::new(&target)
+            .arg("--version")
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
+        if let (Some(sha), Some(ver)) = (head_sha, installed_ver)
+            && ver.contains(&sha)
+        {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "action": "up_to_date",
+                    "target": target.display().to_string(),
+                    "git_sha": sha
+                }))?
+            );
+            return Ok(());
+        }
+    }
+
     if !args.skip_build {
         let web_status = Command::new("npm")
             .args(["run", "build:all"])
@@ -148,12 +179,27 @@ fn prev_path(target: &Path) -> PathBuf {
     parent.join(format!(".{name}.prev"))
 }
 
+#[cfg(unix)]
+fn set_executable_mode(path: &Path) -> Result<()> {
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn set_executable_mode(_path: &Path) -> Result<()> {
+    Ok(())
+}
+
+fn shell_single_quote(raw: &str) -> String {
+    format!("'{}'", raw.replace('\'', "'\"'\"'"))
+}
+
 fn atomic_replace(src: &Path, dst: &Path) -> Result<()> {
     let parent = dst.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)?;
     let tmp = parent.join(format!(".assay.tmp.{}", std::process::id()));
     fs::copy(src, &tmp)?;
-    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755))?;
+    set_executable_mode(&tmp)?;
     if dst.is_file() {
         let _ = fs::copy(dst, prev_path(dst));
     }
@@ -165,9 +211,9 @@ fn install_post_merge_hook(source: &Path) -> Result<PathBuf> {
     let hook_dir = source.join(".git/hooks");
     fs::create_dir_all(&hook_dir)?;
     let hook_path = hook_dir.join("post-merge");
+    let quoted_source = shell_single_quote(&source.to_string_lossy());
     let snippet = format!(
-        "\n{POST_MERGE_HOOK_MARKER}\nif [ \"$(git rev-parse --abbrev-ref HEAD)\" = \"main\" ] && command -v assay >/dev/null 2>&1; then\n  (assay self-update --source \"{}\" --force >/dev/null 2>&1 &)\nfi\n",
-        source.display()
+        "\n{POST_MERGE_HOOK_MARKER}\nif [ \"$(git rev-parse --abbrev-ref HEAD)\" = \"main\" ] && command -v assay >/dev/null 2>&1; then\n  (assay self-update --source {quoted_source} --force >/dev/null 2>&1 &)\nfi\n",
     );
     let existing = fs::read_to_string(&hook_path).unwrap_or_default();
     if !existing.contains(POST_MERGE_HOOK_MARKER) {
@@ -179,7 +225,7 @@ fn install_post_merge_hook(source: &Path) -> Result<PathBuf> {
             writeln!(f, "#!/usr/bin/env bash")?;
         }
         write!(f, "{snippet}")?;
-        fs::set_permissions(&hook_path, fs::Permissions::from_mode(0o755))?;
+        set_executable_mode(&hook_path)?;
     }
     Ok(hook_path)
 }

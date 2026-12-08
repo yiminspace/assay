@@ -48,6 +48,8 @@ pub struct SourceProviderConfig {
     #[serde(default)]
     pub default_replay_session_id: Option<String>,
     #[serde(default)]
+    pub session_header: Option<String>,
+    #[serde(default)]
     pub default_profile: Option<String>,
     #[serde(default)]
     pub timeout_seconds: Option<u64>,

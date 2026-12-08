@@ -18,6 +18,7 @@ url_patterns = ["https://logs.example.com/*"]
 fetch_command = ["my-log-cli", "get", "{ref}", "--profile", "{profile}", "--format", "json"]
 link_command = ["my-log-cli", "link", "--profile", "{profile}", "--log-id", "{log_id}"]
 session_link_command = ["my-log-cli", "link", "--profile", "{profile}", "--session", "{session_id}"]
+session_header = "x-trace-session-id"
 default_replay_session_id = "00000000-0000-4000-8000-000000000000"
 
 [targets.openai]

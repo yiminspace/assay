@@ -310,10 +310,8 @@ export function RunsView({
   }
 
   const passed = isRunPassed(displayedRun);
-  const parentDetail = runDetailCache[activeRun.id] ?? null;
-  const activeConts = parentDetail?.continuations ?? contMap.get(activeRun.id) ?? [];
   const batchConts = activeBatch.runs.flatMap((r, idx) =>
-    (r.id === activeRun.id ? activeConts : contMap.get(r.id) ?? []).map((c) => ({
+    (contMap.get(r.id) ?? []).map((c) => ({
       run: c,
       fromRepeat: idx + 1,
     })),

@@ -341,13 +341,29 @@ pub fn delete_dot_path(target: &mut Value, path: &str) {
     }
     let mut cursor = target;
     for seg in &segments[..segments.len() - 1] {
-        let Some(next) = cursor.as_object_mut().and_then(|o| o.get_mut(*seg)) else {
+        let next = match cursor {
+            Value::Array(arr) => seg.parse::<usize>().ok().and_then(|idx| arr.get_mut(idx)),
+            Value::Object(obj) => obj.get_mut(*seg),
+            _ => None,
+        };
+        let Some(next) = next else {
             return;
         };
         cursor = next;
     }
-    if let Some(obj) = cursor.as_object_mut() {
-        obj.remove(segments[segments.len() - 1]);
+    let last = segments[segments.len() - 1];
+    match cursor {
+        Value::Array(arr) => {
+            if let Ok(idx) = last.parse::<usize>()
+                && idx < arr.len()
+            {
+                arr.remove(idx);
+            }
+        }
+        Value::Object(obj) => {
+            obj.remove(last);
+        }
+        _ => {}
     }
 }
 
@@ -405,8 +421,12 @@ pub fn extract_response_summary(resp: &Value, kind: ApiKind) -> ResponseSummary 
                 .and_then(Value::as_str)
                 .map(ToString::to_string);
             let mut texts = Vec::new();
-            if let Some(output_text) = resp.get("output_text").and_then(Value::as_str)
-                && !output_text.is_empty()
+            let has_top_output_text = resp
+                .get("output_text")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty());
+            if has_top_output_text
+                && let Some(output_text) = resp.get("output_text").and_then(Value::as_str)
             {
                 texts.push(output_text.to_string());
             }
@@ -437,7 +457,7 @@ pub fn extract_response_summary(resp: &Value, kind: ApiKind) -> ResponseSummary 
                             arguments,
                         });
                     } else if typ == "message"
-                        && texts.is_empty()
+                        && !has_top_output_text
                         && let Some(content) = item.get("content")
                     {
                         let flat = flatten_message_content(content);
@@ -854,5 +874,31 @@ mod tests {
         assert_eq!(chat_msgs[3].role, "assistant");
         assert!(chat_msgs[3].is_output);
         assert_eq!(chat_msgs[3].content, "Your plan is Pro.");
+    }
+
+    #[test]
+    fn collects_multiple_responses_messages_and_deletes_array_dot_paths() {
+        let resp = json!({
+            "id": "resp_multi",
+            "status": "completed",
+            "output": [
+                {"type": "message", "content": [{"type": "output_text", "text": "First paragraph."}]},
+                {"type": "message", "content": [{"type": "output_text", "text": "Second paragraph."}]}
+            ]
+        });
+        let summary = extract_response_summary(&resp, ApiKind::Responses);
+        assert_eq!(summary.text, "First paragraph.\nSecond paragraph.");
+
+        let mut body = json!({
+            "tools": [
+                {"name": "t0", "strict": true},
+                {"name": "t1", "strict": false}
+            ]
+        });
+        delete_dot_path(&mut body, "tools.0.strict");
+        assert!(body["tools"][0].get("strict").is_none());
+        assert_eq!(body["tools"][1]["strict"], false);
+        delete_dot_path(&mut body, "tools.1");
+        assert_eq!(body["tools"].as_array().unwrap().len(), 1);
     }
 }

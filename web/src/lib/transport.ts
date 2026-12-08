@@ -87,7 +87,10 @@ class HttpTransport implements AssayTransport {
     const listUrl = query.toString() ? `/api/experiments?${query.toString()}` : "/api/experiments";
     const listRes = await fetch(listUrl);
     if (!listRes.ok) throw new Error(`HTTP ${listRes.status}`);
-    const listData = (await listRes.json()) as { experiments: ExperimentSummary[] };
+    const listData = (await listRes.json()) as {
+      experiments: ExperimentSummary[];
+      translation_configured?: boolean;
+    };
     const experiments = listData.experiments ?? [];
     const targetId = experimentId || experiments[0]?.id || null;
     const detail = targetId ? await this.getExperiment(targetId).catch(() => null) : null;
@@ -96,7 +99,7 @@ class HttpTransport implements AssayTransport {
       active_experiment_id: targetId,
       experiments,
       detail,
-      translation_configured: true,
+      translation_configured: Boolean(listData.translation_configured),
     };
   }
 
@@ -113,11 +116,21 @@ class HttpTransport implements AssayTransport {
   }
 
   async retryTranslation(experimentId: string, force = true): Promise<ExperimentDetail | null> {
-    await fetch(`/api/experiments/${encodeURIComponent(experimentId)}/translate`, {
+    const res = await fetch(`/api/experiments/${encodeURIComponent(experimentId)}/translate`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ force }),
     });
+    if (!res.ok) {
+      let msg = `HTTP ${res.status}`;
+      try {
+        const body = (await res.json()) as { error?: string };
+        if (body.error) msg = body.error;
+      } catch {
+        // Ignore non-JSON error body
+      }
+      throw new Error(msg);
+    }
     return this.getExperiment(experimentId).catch(() => null);
   }
 
@@ -238,7 +251,9 @@ class McpAppTransport implements AssayTransport {
       if (!receivedInitialToolResult) {
         try {
           const payload = await this.getState(null, null);
-          callbacks.onPayload(payload);
+          if (!receivedInitialToolResult) {
+            callbacks.onPayload(payload);
+          }
         } catch {
           // Ignore transient startup error
         }

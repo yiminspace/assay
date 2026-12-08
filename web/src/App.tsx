@@ -18,6 +18,7 @@ export default function App() {
   const [experiments, setExperiments] = useState<ExperimentSummary[]>([]);
   const [activeExpId, setActiveExpId] = useState<string | null>(null);
   const [detail, setDetail] = useState<ExperimentDetail | null>(null);
+  const [translationConfigured, setTranslationConfigured] = useState(true);
   const [tab, setTab] = useState<"diff" | "runs">("diff");
   const [loading, setLoading] = useState(true);
   const [toast, setToast] = useState<string | null>(null);
@@ -50,6 +51,9 @@ export default function App() {
     setLoading(false);
     if (payload.conversation_id !== undefined) {
       setConversationId(payload.conversation_id ?? null);
+    }
+    if (payload.translation_configured !== undefined) {
+      setTranslationConfigured(Boolean(payload.translation_configured));
     }
     setExperiments(payload.experiments ?? []);
     if (payload.tab === "diff" || payload.tab === "runs") {
@@ -109,7 +113,7 @@ export default function App() {
   }, [transport, applyPayload, refreshActiveExperiment]);
 
   const hasPendingTranslation = Boolean(
-    detail?.diffs.some((d) => d.pending_translations > 0),
+    translationConfigured && detail?.diffs.some((d) => d.pending_translations > 0),
   );
   useEffect(() => {
     if (!hasPendingTranslation || !activeExpId) return;
@@ -124,7 +128,9 @@ export default function App() {
     setSwitcherOpen(false);
     try {
       const next = await transport.getExperiment(expId);
-      setDetail(next);
+      if (activeExpRef.current === expId) {
+        setDetail(next);
+      }
     } catch {
       showToast("加载实验失败");
     }
@@ -164,22 +170,27 @@ export default function App() {
     candidateId: string;
     hunk: DiffHunk;
     side: "before" | "after";
+    lang: "zh" | "en";
     selectedQuote?: string;
     body: string;
     mode: "context" | "copy";
   }) => {
     if (!activeExpId) return;
     const dispatchedTo = params.mode === "context" ? "model_context" : "clipboard";
-    const quoteEn =
-      params.selectedQuote ||
-      (params.side === "before"
+    const quoteEn = params.selectedQuote
+      ? params.lang === "en"
+        ? params.selectedQuote
+        : ""
+      : params.side === "before"
         ? params.hunk.before || params.hunk.after
-        : params.hunk.after || params.hunk.before);
-    const quoteZh =
-      params.selectedQuote ||
-      (params.side === "before"
+        : params.hunk.after || params.hunk.before;
+    const quoteZh = params.selectedQuote
+      ? params.lang === "zh"
+        ? params.selectedQuote
+        : ""
+      : params.side === "before"
         ? params.hunk.before_zh || params.hunk.after_zh
-        : params.hunk.after_zh || params.hunk.before_zh);
+        : params.hunk.after_zh || params.hunk.before_zh;
 
     const res = await transport.saveReview({
       experiment_id: activeExpId,
@@ -454,6 +465,7 @@ export default function App() {
             </div>
           ) : tab === "diff" ? (
             <DiffView
+              key={detail.experiment.id}
               experimentId={detail.experiment.id}
               diffs={detail.diffs}
               reviews={detail.reviews}
@@ -461,6 +473,7 @@ export default function App() {
               capabilities={capabilities}
               isWide={isWide}
               bilingualWide={bilingualWide}
+              translationConfigured={translationConfigured}
               onToggleBilingualWide={() => setBilingualWide((v) => !v)}
               onRetryTranslation={() => void handleRetryTranslation()}
               onOpenLink={(url) => void transport.openLink(url)}
@@ -469,6 +482,7 @@ export default function App() {
             />
           ) : (
             <RunsView
+              key={detail.experiment.id}
               runs={detail.runs}
               isWide={isWide}
               onLoadRunDetail={(runId) => transport.getRunDetail(runId)}

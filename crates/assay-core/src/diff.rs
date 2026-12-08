@@ -184,7 +184,14 @@ fn tool_entry_name(tool: &Value) -> Option<String> {
         .map(ToString::to_string)
 }
 
-fn collect_changed_tool_strings(
+fn render_schema_value(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        other => serde_json::to_string_pretty(other).unwrap_or_else(|_| other.to_string()),
+    }
+}
+
+fn collect_changed_tool_fields(
     before: &Value,
     after: &Value,
     path: &str,
@@ -210,18 +217,28 @@ fn collect_changed_tool_strings(
                     format!("{path}.{k}")
                 };
                 match (oa.get(k), ob.get(k)) {
-                    (Some(va), Some(vb)) => collect_changed_tool_strings(va, vb, &next_path, out),
-                    (Some(Value::String(sa)), None) => {
-                        out.push((next_path, sa.clone(), String::new()));
+                    (Some(va), Some(vb)) => collect_changed_tool_fields(va, vb, &next_path, out),
+                    (Some(va), None) => {
+                        out.push((next_path, render_schema_value(va), String::new()));
                     }
-                    (None, Some(Value::String(sb))) => {
-                        out.push((next_path, String::new(), sb.clone()));
+                    (None, Some(vb)) => {
+                        out.push((next_path, String::new(), render_schema_value(vb)));
                     }
-                    _ => {}
+                    (None, None) => {}
                 }
             }
         }
-        _ => {}
+        (a, b) => {
+            out.push((
+                if path.is_empty() {
+                    "schema".to_string()
+                } else {
+                    path.to_string()
+                },
+                render_schema_value(a),
+                render_schema_value(b),
+            ));
+        }
     }
 }
 
@@ -238,23 +255,82 @@ fn shorten_tool_field_path(raw: &str) -> String {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn push_tool_hunk(
+    hunks: &mut Vec<DiffHunk>,
+    added: &mut usize,
+    removed: &mut usize,
+    translations: &HashMap<String, TranslationEntry>,
+    start_index: usize,
+    section_label: String,
+    before_str: String,
+    after_str: String,
+) {
+    let idx = start_index + hunks.len();
+    let content_hash = compute_hunk_hash(&before_str, &after_str);
+    let (before_segments, after_segments) = compute_inline_segments(&before_str, &after_str);
+    let (translation_status, before_zh, after_zh, translation_error) =
+        lookup_translation(translations, &content_hash);
+    let before_cnt = if before_str.is_empty() {
+        0
+    } else {
+        before_str.lines().count().max(1)
+    };
+    let after_cnt = if after_str.is_empty() {
+        0
+    } else {
+        after_str.lines().count().max(1)
+    };
+    *removed += before_cnt;
+    *added += after_cnt;
+
+    hunks.push(DiffHunk {
+        hunk_id: format!("hunk_{}", idx + 1),
+        content_hash,
+        index: idx,
+        before_start: 0,
+        before_count: before_cnt,
+        after_start: 0,
+        after_count: after_cnt,
+        collapsed_before_lines: 0,
+        before: before_str,
+        after: after_str,
+        before_segments,
+        after_segments,
+        translation_status,
+        before_zh,
+        after_zh,
+        translation_error,
+        section_label: Some(section_label),
+        note: None,
+    });
+}
+
 fn compute_tool_schema_hunks(
     baseline_body: &Value,
     patched_body: &Value,
     translations: &HashMap<String, TranslationEntry>,
     start_index: usize,
 ) -> (Vec<DiffHunk>, usize, usize) {
-    let Some(base_tools) = baseline_body.get("tools").and_then(Value::as_array) else {
-        return (Vec::new(), 0, 0);
-    };
-    let Some(cand_tools) = patched_body.get("tools").and_then(Value::as_array) else {
-        return (Vec::new(), 0, 0);
-    };
+    let base_tools = baseline_body
+        .get("tools")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let cand_tools = patched_body
+        .get("tools")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
     if base_tools == cand_tools {
         return (Vec::new(), 0, 0);
     }
 
     let base_by_name: HashMap<String, &Value> = base_tools
+        .iter()
+        .filter_map(|t| tool_entry_name(t).map(|n| (n, t)))
+        .collect();
+    let cand_by_name: HashMap<String, &Value> = cand_tools
         .iter()
         .filter_map(|t| tool_entry_name(t).map(|n| (n, t)))
         .collect();
@@ -268,54 +344,53 @@ fn compute_tool_schema_hunks(
             continue;
         };
         let Some(base_tool) = base_by_name.get(&name) else {
+            push_tool_hunk(
+                &mut hunks,
+                &mut added,
+                &mut removed,
+                translations,
+                start_index,
+                format!("工具 · {name}（新增）"),
+                String::new(),
+                render_schema_value(cand_tool),
+            );
             continue;
         };
         if *base_tool == cand_tool {
             continue;
         }
         let mut diffs = Vec::new();
-        collect_changed_tool_strings(base_tool, cand_tool, "", &mut diffs);
+        collect_changed_tool_fields(base_tool, cand_tool, "", &mut diffs);
         for (field_path, before_str, after_str) in diffs {
-            let idx = start_index + hunks.len();
-            let content_hash = compute_hunk_hash(&before_str, &after_str);
-            let (before_segments, after_segments) =
-                compute_inline_segments(&before_str, &after_str);
-            let (translation_status, before_zh, after_zh, translation_error) =
-                lookup_translation(translations, &content_hash);
             let short = shorten_tool_field_path(&field_path);
-            let before_cnt = if before_str.is_empty() {
-                0
-            } else {
-                before_str.lines().count().max(1)
-            };
-            let after_cnt = if after_str.is_empty() {
-                0
-            } else {
-                after_str.lines().count().max(1)
-            };
-            removed += before_cnt;
-            added += after_cnt;
+            push_tool_hunk(
+                &mut hunks,
+                &mut added,
+                &mut removed,
+                translations,
+                start_index,
+                format!("工具 · {name}.{short}"),
+                before_str,
+                after_str,
+            );
+        }
+    }
 
-            hunks.push(DiffHunk {
-                hunk_id: format!("hunk_{}", idx + 1),
-                content_hash,
-                index: idx,
-                before_start: 0,
-                before_count: before_cnt,
-                after_start: 0,
-                after_count: after_cnt,
-                collapsed_before_lines: 0,
-                before: before_str,
-                after: after_str,
-                before_segments,
-                after_segments,
-                translation_status,
-                before_zh,
-                after_zh,
-                translation_error,
-                section_label: Some(format!("工具 · {name}.{short}")),
-                note: None,
-            });
+    for base_tool in base_tools {
+        let Some(name) = tool_entry_name(base_tool) else {
+            continue;
+        };
+        if !cand_by_name.contains_key(&name) {
+            push_tool_hunk(
+                &mut hunks,
+                &mut added,
+                &mut removed,
+                translations,
+                start_index,
+                format!("工具 · {name}（移除）"),
+                render_schema_value(base_tool),
+                String::new(),
+            );
         }
     }
 
@@ -562,5 +637,77 @@ mod tests {
         assert_eq!(view.hunks[1].before, "Old message prompt.");
         assert_eq!(view.hunks[1].after, "Short conversational prompt.");
         assert_eq!(view.hunks[1].note.as_deref(), Some("收紧工具字段描述"));
+    }
+
+    #[test]
+    fn diffs_added_removed_tools_and_non_string_schema_fields() {
+        let baseline = CanonicalRequest {
+            api_kind: ApiKind::Responses,
+            model: "gpt-test".into(),
+            body: json!({
+                "instructions": "Keep same prompt.",
+                "tools": [
+                    {
+                        "type": "function",
+                        "name": "legacy_tool",
+                        "parameters": {"type": "object", "required": ["a"]}
+                    },
+                    {
+                        "type": "function",
+                        "name": "device_check",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {"prop": {"type": "string", "enum": ["a", "b"]}},
+                            "required": ["prop"]
+                        }
+                    }
+                ]
+            }),
+            headers: BTreeMap::new(),
+            source_ref: None,
+            source_kind: None,
+        };
+        let mut patch = CandidatePatch::default();
+        patch.body_set.insert(
+            "tools".into(),
+            json!([
+                {
+                    "type": "function",
+                    "name": "device_check",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"prop": {"type": "string", "enum": ["a", "b", "c"]}},
+                        "required": ["prop"]
+                    }
+                },
+                {
+                    "type": "function",
+                    "name": "new_tool",
+                    "description": "Added tool."
+                }
+            ]),
+        );
+        let cand = Candidate {
+            id: "cand_2".into(),
+            experiment_id: "exp_1".into(),
+            label: "v2".into(),
+            parent_id: None,
+            patch,
+            rationale: String::new(),
+            created_at: "2026-12-08T00:00:00Z".into(),
+        };
+        let view = build_candidate_diff_view(&baseline, &cand, &HashMap::new());
+        let labels: Vec<String> = view
+            .hunks
+            .iter()
+            .filter_map(|h| h.section_label.clone())
+            .collect();
+        assert!(
+            labels
+                .iter()
+                .any(|l| l.contains("device_check") && l.contains("enum"))
+        );
+        assert!(labels.iter().any(|l| l == "工具 · new_tool（新增）"));
+        assert!(labels.iter().any(|l| l == "工具 · legacy_tool（移除）"));
     }
 }
