@@ -1,0 +1,16 @@
+/target/
+/web/node_modules/
+/web/tsconfig.tsbuildinfo
+/web/dist/
+/web/dist-mcp/
+/.pytest_cache/
+/__pycache__/
+*.pyc
+.DS_Store
+*.sqlite
+*.sqlite3
+*.db
+*.db-wal
+*.db-shm
+config.toml
+.assay-preview/
