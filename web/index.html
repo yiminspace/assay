@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Assay</title>
+    <script>
+      (function () {
+        var prefs = { theme: "slate", mode: "dark", style: "classic", tone: "quiet" };
+        try {
+          var raw = localStorage.getItem("vg_prefs");
+          if (raw) {
+            var p = JSON.parse(raw);
+            if (p && p.theme && p.mode && p.style && p.tone) prefs = p;
+          }
+        } catch (e) {}
+        var el = document.documentElement;
+        el.classList.add("vg");
+        el.setAttribute("data-theme", prefs.theme);
+        el.setAttribute("data-mode", prefs.mode);
+        el.setAttribute("data-style", prefs.style);
+        el.setAttribute("data-tone", prefs.tone);
+      })();
+    </script>
+  </head>
+  <body class="vg-app vg-fullscreen">
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

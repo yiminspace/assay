@@ -1,0 +1,566 @@
+use std::collections::{BTreeMap, HashMap};
+
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use similar::{ChangeTag, TextDiff};
+
+use crate::canonical::{apply_candidate_patch, extract_prompt_text};
+use crate::models::{
+    Candidate, CandidateDiffView, CanonicalRequest, DiffHunk, InlineSegKind, InlineSegment,
+    TranslationEntry, TranslationStatus,
+};
+
+pub fn compute_hunk_hash(before: &str, after: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(before.trim_end_matches('\n').as_bytes());
+    hasher.update(b"\0");
+    hasher.update(after.trim_end_matches('\n').as_bytes());
+    hex::encode(hasher.finalize())
+}
+
+fn extract_prompt_section_label(
+    all_lines: &[&str],
+    line_1based: usize,
+    hunk_text: &str,
+) -> Option<String> {
+    // 1. Check if the hunk itself starts with a markdown bold lead-in like `- **Manual takeover (`cu_takeover`).**`
+    if let Some(first) = hunk_text.lines().find(|l| !l.trim().is_empty()) {
+        let trimmed = first.trim();
+        if let Some(start) = trimmed.find("**") {
+            let rest = &trimmed[start + 2..];
+            if let Some(end) = rest.find("**") {
+                let candidate = rest[..end]
+                    .trim()
+                    .trim_end_matches(['.', ':', '：', '。'])
+                    .trim();
+                if !candidate.is_empty() && candidate.chars().count() <= 64 {
+                    return Some(candidate.replace('`', ""));
+                }
+            }
+        }
+    }
+    // 2. Otherwise walk upward for the nearest markdown heading (`# ...` / `## ...`)
+    let up_to = line_1based.saturating_sub(1).min(all_lines.len());
+    for line in all_lines[..up_to].iter().rev() {
+        let t = line.trim();
+        if t.starts_with('#') {
+            let heading = t.trim_start_matches('#').trim();
+            if !heading.is_empty() && heading.chars().count() <= 64 {
+                return Some(heading.to_string());
+            }
+        }
+    }
+    None
+}
+
+pub fn compute_prompt_hunks(
+    before_text: &str,
+    after_text: &str,
+    translations: &HashMap<String, TranslationEntry>,
+) -> (Vec<DiffHunk>, usize, usize) {
+    let diff = TextDiff::from_lines(before_text, after_text);
+    let base_lines: Vec<&str> = before_text.lines().collect();
+    let mut hunks = Vec::new();
+    let mut total_added = 0usize;
+    let mut total_removed = 0usize;
+    let mut prev_old_end = 0usize;
+
+    for (idx, group) in diff.grouped_ops(0).into_iter().enumerate() {
+        let mut before_lines = Vec::new();
+        let mut after_lines = Vec::new();
+        let mut before_start = usize::MAX;
+        let mut after_start = usize::MAX;
+        let mut old_end = 0usize;
+
+        for op in &group {
+            let old_r = op.old_range();
+            let new_r = op.new_range();
+            before_start = before_start.min(old_r.start + 1);
+            after_start = after_start.min(new_r.start + 1);
+            old_end = old_end.max(old_r.end);
+
+            for change in diff.iter_changes(op) {
+                let line = change.value().trim_end_matches('\n');
+                match change.tag() {
+                    ChangeTag::Delete => {
+                        before_lines.push(line.to_string());
+                        total_removed += 1;
+                    }
+                    ChangeTag::Insert => {
+                        after_lines.push(line.to_string());
+                        total_added += 1;
+                    }
+                    ChangeTag::Equal => {
+                        before_lines.push(line.to_string());
+                        after_lines.push(line.to_string());
+                    }
+                }
+            }
+        }
+
+        if before_lines.is_empty() && after_lines.is_empty() {
+            continue;
+        }
+
+        let before_str = before_lines.join("\n");
+        let after_str = after_lines.join("\n");
+        let content_hash = compute_hunk_hash(&before_str, &after_str);
+        let (before_segments, after_segments) = compute_inline_segments(&before_str, &after_str);
+        let resolved_before_start = if before_start == usize::MAX {
+            1
+        } else {
+            before_start
+        };
+        let resolved_after_start = if after_start == usize::MAX {
+            1
+        } else {
+            after_start
+        };
+        let collapsed_before_lines = resolved_before_start.saturating_sub(prev_old_end + 1);
+        prev_old_end = old_end;
+
+        let (translation_status, before_zh, after_zh, translation_error) =
+            lookup_translation(translations, &content_hash);
+        let section_label = extract_prompt_section_label(
+            &base_lines,
+            resolved_before_start,
+            if !after_str.is_empty() {
+                &after_str
+            } else {
+                &before_str
+            },
+        );
+
+        hunks.push(DiffHunk {
+            hunk_id: format!("hunk_{}", idx + 1),
+            content_hash,
+            index: idx,
+            before_start: resolved_before_start,
+            before_count: before_lines.len(),
+            after_start: resolved_after_start,
+            after_count: after_lines.len(),
+            collapsed_before_lines,
+            before: before_str,
+            after: after_str,
+            before_segments,
+            after_segments,
+            translation_status,
+            before_zh,
+            after_zh,
+            translation_error,
+            section_label,
+            note: None,
+        });
+    }
+
+    (hunks, total_added, total_removed)
+}
+
+fn lookup_translation(
+    translations: &HashMap<String, TranslationEntry>,
+    content_hash: &str,
+) -> (TranslationStatus, String, String, Option<String>) {
+    if let Some(entry) = translations.get(content_hash) {
+        (
+            entry.status,
+            entry.before_zh.clone(),
+            entry.after_zh.clone(),
+            entry.error.clone(),
+        )
+    } else {
+        (
+            TranslationStatus::Pending,
+            String::new(),
+            String::new(),
+            None,
+        )
+    }
+}
+
+fn tool_entry_name(tool: &Value) -> Option<String> {
+    tool.get("name")
+        .or_else(|| tool.pointer("/function/name"))
+        .and_then(Value::as_str)
+        .map(ToString::to_string)
+}
+
+fn collect_changed_tool_strings(
+    before: &Value,
+    after: &Value,
+    path: &str,
+    out: &mut Vec<(String, String, String)>,
+) {
+    if before == after {
+        return;
+    }
+    match (before, after) {
+        (Value::String(a), Value::String(b)) => {
+            if a != b {
+                out.push((path.to_string(), a.clone(), b.clone()));
+            }
+        }
+        (Value::Object(oa), Value::Object(ob)) => {
+            let mut keys: Vec<&str> = oa.keys().chain(ob.keys()).map(String::as_str).collect();
+            keys.sort_unstable();
+            keys.dedup();
+            for k in keys {
+                let next_path = if path.is_empty() {
+                    k.to_string()
+                } else {
+                    format!("{path}.{k}")
+                };
+                match (oa.get(k), ob.get(k)) {
+                    (Some(va), Some(vb)) => collect_changed_tool_strings(va, vb, &next_path, out),
+                    (Some(Value::String(sa)), None) => {
+                        out.push((next_path, sa.clone(), String::new()));
+                    }
+                    (None, Some(Value::String(sb))) => {
+                        out.push((next_path, String::new(), sb.clone()));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn shorten_tool_field_path(raw: &str) -> String {
+    let s = raw
+        .strip_prefix("function.")
+        .unwrap_or(raw)
+        .replace("parameters.properties.", "")
+        .replace(".description", "");
+    if s.is_empty() || s == "description" {
+        "description".to_string()
+    } else {
+        s
+    }
+}
+
+fn compute_tool_schema_hunks(
+    baseline_body: &Value,
+    patched_body: &Value,
+    translations: &HashMap<String, TranslationEntry>,
+    start_index: usize,
+) -> (Vec<DiffHunk>, usize, usize) {
+    let Some(base_tools) = baseline_body.get("tools").and_then(Value::as_array) else {
+        return (Vec::new(), 0, 0);
+    };
+    let Some(cand_tools) = patched_body.get("tools").and_then(Value::as_array) else {
+        return (Vec::new(), 0, 0);
+    };
+    if base_tools == cand_tools {
+        return (Vec::new(), 0, 0);
+    }
+
+    let base_by_name: HashMap<String, &Value> = base_tools
+        .iter()
+        .filter_map(|t| tool_entry_name(t).map(|n| (n, t)))
+        .collect();
+
+    let mut hunks = Vec::new();
+    let mut added = 0usize;
+    let mut removed = 0usize;
+
+    for cand_tool in cand_tools {
+        let Some(name) = tool_entry_name(cand_tool) else {
+            continue;
+        };
+        let Some(base_tool) = base_by_name.get(&name) else {
+            continue;
+        };
+        if *base_tool == cand_tool {
+            continue;
+        }
+        let mut diffs = Vec::new();
+        collect_changed_tool_strings(base_tool, cand_tool, "", &mut diffs);
+        for (field_path, before_str, after_str) in diffs {
+            let idx = start_index + hunks.len();
+            let content_hash = compute_hunk_hash(&before_str, &after_str);
+            let (before_segments, after_segments) =
+                compute_inline_segments(&before_str, &after_str);
+            let (translation_status, before_zh, after_zh, translation_error) =
+                lookup_translation(translations, &content_hash);
+            let short = shorten_tool_field_path(&field_path);
+            let before_cnt = if before_str.is_empty() {
+                0
+            } else {
+                before_str.lines().count().max(1)
+            };
+            let after_cnt = if after_str.is_empty() {
+                0
+            } else {
+                after_str.lines().count().max(1)
+            };
+            removed += before_cnt;
+            added += after_cnt;
+
+            hunks.push(DiffHunk {
+                hunk_id: format!("hunk_{}", idx + 1),
+                content_hash,
+                index: idx,
+                before_start: 0,
+                before_count: before_cnt,
+                after_start: 0,
+                after_count: after_cnt,
+                collapsed_before_lines: 0,
+                before: before_str,
+                after: after_str,
+                before_segments,
+                after_segments,
+                translation_status,
+                before_zh,
+                after_zh,
+                translation_error,
+                section_label: Some(format!("工具 · {name}.{short}")),
+                note: None,
+            });
+        }
+    }
+
+    (hunks, added, removed)
+}
+
+fn match_hunk_note(hunk: &DiffHunk, notes: &BTreeMap<String, String>) -> Option<String> {
+    if notes.is_empty() {
+        return None;
+    }
+    let idx_key = (hunk.index + 1).to_string();
+    if let Some(v) = notes.get(&hunk.hunk_id).or_else(|| notes.get(&idx_key)) {
+        return Some(v.clone());
+    }
+    if hunk.before_start > 0 {
+        let line_key = format!("L{}", hunk.before_start);
+        if let Some(v) = notes.get(&line_key) {
+            return Some(v.clone());
+        }
+    }
+    if let Some(ref label) = hunk.section_label {
+        let lower_label = label.to_lowercase();
+        for (k, v) in notes {
+            let kl = k.trim().to_lowercase();
+            if !kl.is_empty() && lower_label.contains(&kl) {
+                return Some(v.clone());
+            }
+        }
+    }
+    None
+}
+
+pub fn compute_inline_segments(
+    before: &str,
+    after: &str,
+) -> (Vec<InlineSegment>, Vec<InlineSegment>) {
+    if before.is_empty() && after.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    if before.is_empty() {
+        return (
+            Vec::new(),
+            vec![InlineSegment {
+                kind: InlineSegKind::Insert,
+                text: after.to_string(),
+            }],
+        );
+    }
+    if after.is_empty() {
+        return (
+            vec![InlineSegment {
+                kind: InlineSegKind::Delete,
+                text: before.to_string(),
+            }],
+            Vec::new(),
+        );
+    }
+
+    let diff = TextDiff::from_words(before, after);
+    let mut left = Vec::new();
+    let mut right = Vec::new();
+
+    for change in diff.iter_all_changes() {
+        let txt = change.value().to_string();
+        match change.tag() {
+            ChangeTag::Equal => {
+                push_seg(&mut left, InlineSegKind::Equal, &txt);
+                push_seg(&mut right, InlineSegKind::Equal, &txt);
+            }
+            ChangeTag::Delete => push_seg(&mut left, InlineSegKind::Delete, &txt),
+            ChangeTag::Insert => push_seg(&mut right, InlineSegKind::Insert, &txt),
+        }
+    }
+    (left, right)
+}
+
+fn push_seg(list: &mut Vec<InlineSegment>, kind: InlineSegKind, text: &str) {
+    if let Some(last) = list.last_mut()
+        && last.kind == kind
+    {
+        last.text.push_str(text);
+        return;
+    }
+    list.push(InlineSegment {
+        kind,
+        text: text.to_string(),
+    });
+}
+
+pub fn build_candidate_diff_view(
+    baseline: &CanonicalRequest,
+    candidate: &Candidate,
+    translations: &HashMap<String, TranslationEntry>,
+) -> CandidateDiffView {
+    let base_prompt = extract_prompt_text(baseline);
+    let patched =
+        apply_candidate_patch(baseline, &candidate.patch).unwrap_or_else(|_| baseline.clone());
+    let cand_prompt = extract_prompt_text(&patched);
+    let (mut hunks, mut added_lines, mut removed_lines) =
+        compute_prompt_hunks(&base_prompt, &cand_prompt, translations);
+
+    // Diff changed tool schema descriptions into first-class translated hunks instead of dumping raw JSON
+    let (tool_hunks, tool_added, tool_removed) =
+        compute_tool_schema_hunks(&baseline.body, &patched.body, translations, hunks.len());
+    hunks.extend(tool_hunks);
+    added_lines += tool_added;
+    removed_lines += tool_removed;
+
+    // Attach optional explicit per-hunk notes
+    for hunk in &mut hunks {
+        hunk.note = match_hunk_note(hunk, &candidate.patch.hunk_notes);
+    }
+
+    let pending_translations = hunks
+        .iter()
+        .filter(|h| h.translation_status == TranslationStatus::Pending)
+        .count();
+    let failed_translations = hunks
+        .iter()
+        .filter(|h| h.translation_status == TranslationStatus::Failed)
+        .count();
+
+    let mut other_changes = Vec::new();
+    for (k, v) in &candidate.patch.body_set {
+        if k == "tools" || k.starts_with("tools.") {
+            // Tool schema edits are presented cleanly as diff hunks above; never dump raw JSON walls.
+            continue;
+        }
+        let rendered = v.to_string();
+        if rendered.len() <= 72 && !v.is_object() && !v.is_array() {
+            other_changes.push(format!("{k} = {rendered}"));
+        } else {
+            other_changes.push(format!("已修改 {k}"));
+        }
+    }
+    for k in &candidate.patch.body_del {
+        other_changes.push(format!("移除 {k}"));
+    }
+    if candidate.patch.input_text.is_some() {
+        other_changes.push("替换首条用户输入".to_string());
+    }
+    for k in candidate.patch.headers.keys() {
+        other_changes.push(format!("header: {k}"));
+    }
+
+    CandidateDiffView {
+        candidate_id: candidate.id.clone(),
+        label: candidate.label.clone(),
+        rationale: candidate.rationale.clone(),
+        added_lines,
+        removed_lines,
+        total_lines: cand_prompt.lines().count(),
+        pending_translations,
+        failed_translations,
+        hunks,
+        other_changes,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::{ApiKind, CandidatePatch};
+    use serde_json::json;
+
+    #[test]
+    fn computes_only_changed_hunks_with_stable_hash() {
+        let before = "## Security\nLine 2\nAlways open Settings immediately.\nLine 4\n";
+        let after = "## Security\nLine 2\nCheck prerequisite before opening Settings.\nLine 4\n";
+        let map = HashMap::new();
+        let (hunks, added, removed) = compute_prompt_hunks(before, after, &map);
+        assert_eq!(hunks.len(), 1);
+        assert_eq!(added, 1);
+        assert_eq!(removed, 1);
+        assert_eq!(hunks[0].collapsed_before_lines, 2);
+        assert_eq!(hunks[0].section_label.as_deref(), Some("Security"));
+        assert_eq!(
+            hunks[0].content_hash,
+            compute_hunk_hash(
+                "Always open Settings immediately.",
+                "Check prerequisite before opening Settings."
+            )
+        );
+    }
+
+    #[test]
+    fn diffs_tool_schema_changes_into_hunks_without_dumping_raw_json() {
+        let baseline = CanonicalRequest {
+            api_kind: ApiKind::Responses,
+            model: "gpt-test".into(),
+            body: json!({
+                "instructions": "- **Manual takeover (`cu_takeover`).** Old rule.",
+                "tools": [
+                    {
+                        "type": "function",
+                        "name": "cu_takeover",
+                        "description": "Ask user to take over.",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {
+                                "message": {"type": "string", "description": "Old message prompt."}
+                            }
+                        }
+                    }
+                ]
+            }),
+            headers: BTreeMap::new(),
+            source_ref: None,
+            source_kind: None,
+        };
+        let mut patch = CandidatePatch {
+            instructions: Some("- **Manual takeover (`cu_takeover`).** New concise rule.".into()),
+            ..Default::default()
+        };
+        patch.body_set.insert(
+            "tools.0.parameters.properties.message.description".into(),
+            json!("Short conversational prompt."),
+        );
+        patch
+            .hunk_notes
+            .insert("cu_takeover.message".into(), "收紧工具字段描述".into());
+
+        let cand = Candidate {
+            id: "cand_1".into(),
+            experiment_id: "exp_1".into(),
+            label: "v1".into(),
+            parent_id: None,
+            patch,
+            rationale: String::new(),
+            created_at: "2026-12-08T00:00:00Z".into(),
+        };
+
+        let view = build_candidate_diff_view(&baseline, &cand, &HashMap::new());
+        assert_eq!(view.other_changes, Vec::<String>::new());
+        assert_eq!(view.hunks.len(), 2);
+        assert_eq!(
+            view.hunks[0].section_label.as_deref(),
+            Some("Manual takeover (cu_takeover)")
+        );
+        assert_eq!(
+            view.hunks[1].section_label.as_deref(),
+            Some("工具 · cu_takeover.message")
+        );
+        assert_eq!(view.hunks[1].before, "Old message prompt.");
+        assert_eq!(view.hunks[1].after, "Short conversational prompt.");
+        assert_eq!(view.hunks[1].note.as_deref(), Some("收紧工具字段描述"));
+    }
+}

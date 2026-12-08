@@ -1,0 +1,14 @@
+# Changelog
+
+All notable changes to Assay will be documented in this file.
+
+## [Unreleased]
+
+### Added
+- Initial Rust workspace (`assay-core`, `assay-store`, `assay-replay`, `assay-translate`, `assay-server`, `apps/assay`) with SQLite WAL persistence.
+- Decoupled provider configuration (`config.toml`) for external log sources, target resolvers, and translation LLMs.
+- Unified OpenAI Responses & Chat Completions replay, multi-candidate experiments, tool-call continuations, and explicit assertion checks.
+- Non-blocking background hunk translation with SQLite content-hash caching and strict validation.
+- React 19 + `@yiminlab/voyage` frontend built as both standalone SPA (`web/dist/`) and zero-iframe self-contained MCP App (`web/dist-mcp/index.html`).
+- Narrow-viewport review mode with prompt & tool-schema CJK character-level unified diff (default-expanded original, per-hunk notes/links), left-gutter `+` inline review comments via MCP App `updateModelContext`, and a unified Runs view (wide left rail / narrow compact scrollable Matrix-above-Batches dock with copyable log links and multi-turn continuation drill-down).
+- Full verification gates: ESLint, design-token/storage/MCP-bundle invariants, Vitest, Rust fmt/clippy/test, open-source anti-leak invariants, and Playwright visual + MCP bridge regression tests.

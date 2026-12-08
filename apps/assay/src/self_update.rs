@@ -1,0 +1,185 @@
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use assay_core::{AssayError, Result, expand_tilde};
+use clap::Args;
+use serde_json::json;
+
+pub const POST_MERGE_HOOK_MARKER: &str = "# assay-self-update-hook";
+
+#[derive(Debug, Clone, Args)]
+pub struct SelfUpdateArgs {
+    /// Source repository directory (defaults to ASSAY_SOURCE_DIR or compile-time repo root)
+    #[arg(long)]
+    pub source: Option<PathBuf>,
+    /// Target binary path to install/replace (defaults to ~/.local/bin/assay)
+    #[arg(long)]
+    pub target: Option<PathBuf>,
+    /// Rebuild and reinstall even if HEAD matches
+    #[arg(long)]
+    pub force: bool,
+    /// Skip web/cargo build and atomically install existing target/release/assay
+    #[arg(long)]
+    pub skip_build: bool,
+    /// Install a managed git post-merge hook so merging into main auto-updates assay
+    #[arg(long)]
+    pub install_hook: bool,
+    /// Roll back to previous installed binary (.assay.prev)
+    #[arg(long)]
+    pub rollback: bool,
+}
+
+pub fn default_target_bin() -> PathBuf {
+    if let Some(raw) = std::env::var_os("ASSAY_INSTALL_BIN").filter(|v| !v.is_empty()) {
+        return expand_tilde(&raw.to_string_lossy());
+    }
+    dirs::home_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".local/bin/assay")
+}
+
+pub fn resolve_source_dir(explicit: Option<&Path>) -> Result<PathBuf> {
+    if let Some(p) = explicit {
+        return Ok(expand_tilde(&p.to_string_lossy()));
+    }
+    if let Some(raw) = std::env::var_os("ASSAY_SOURCE_DIR").filter(|v| !v.is_empty()) {
+        return Ok(expand_tilde(&raw.to_string_lossy()));
+    }
+    let compiled = env!("ASSAY_BUILD_SOURCE_DIR");
+    if !compiled.is_empty() {
+        return Ok(PathBuf::from(compiled));
+    }
+    Err(AssayError::Validation(
+        "cannot determine source repo directory; pass --source <dir>".into(),
+    ))
+}
+
+pub fn run_self_update(args: &SelfUpdateArgs) -> Result<()> {
+    let target = args
+        .target
+        .as_deref()
+        .map(|p| expand_tilde(&p.to_string_lossy()))
+        .unwrap_or_else(default_target_bin);
+
+    if args.rollback {
+        let prev = prev_path(&target);
+        if !prev.is_file() {
+            return Err(AssayError::NotFound(format!(
+                "no rollback binary found at {}",
+                prev.display()
+            )));
+        }
+        atomic_replace(&prev, &target)?;
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "action": "rollback",
+                "target": target.display().to_string()
+            }))?
+        );
+        return Ok(());
+    }
+
+    let source = resolve_source_dir(args.source.as_deref())?;
+    if args.install_hook {
+        let hook_path = install_post_merge_hook(&source)?;
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "action": "install_hook",
+                "hook": hook_path.display().to_string()
+            }))?
+        );
+        return Ok(());
+    }
+
+    if !args.skip_build {
+        let web_status = Command::new("npm")
+            .args(["run", "build:all"])
+            .current_dir(source.join("web"))
+            .stdin(Stdio::null())
+            .status()?;
+        if !web_status.success() {
+            return Err(AssayError::Provider(
+                "frontend build:all failed during self-update".into(),
+            ));
+        }
+        let cargo_status = Command::new("cargo")
+            .args(["build", "--release", "-p", "assay-cli"])
+            .current_dir(&source)
+            .stdin(Stdio::null())
+            .status()?;
+        if !cargo_status.success() {
+            return Err(AssayError::Provider(
+                "cargo release build failed during self-update".into(),
+            ));
+        }
+    }
+
+    let built = source.join("target/release/assay");
+    if !built.is_file() {
+        return Err(AssayError::NotFound(format!(
+            "release binary not found at {}",
+            built.display()
+        )));
+    }
+    atomic_replace(&built, &target)?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&json!({
+            "action": "installed",
+            "source": built.display().to_string(),
+            "target": target.display().to_string(),
+            "git_sha": env!("ASSAY_GIT_SHA")
+        }))?
+    );
+    Ok(())
+}
+
+fn prev_path(target: &Path) -> PathBuf {
+    let parent = target.parent().unwrap_or_else(|| Path::new("."));
+    let name = target
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("assay");
+    parent.join(format!(".{name}.prev"))
+}
+
+fn atomic_replace(src: &Path, dst: &Path) -> Result<()> {
+    let parent = dst.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let tmp = parent.join(format!(".assay.tmp.{}", std::process::id()));
+    fs::copy(src, &tmp)?;
+    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755))?;
+    if dst.is_file() {
+        let _ = fs::copy(dst, prev_path(dst));
+    }
+    fs::rename(&tmp, dst)?;
+    Ok(())
+}
+
+fn install_post_merge_hook(source: &Path) -> Result<PathBuf> {
+    let hook_dir = source.join(".git/hooks");
+    fs::create_dir_all(&hook_dir)?;
+    let hook_path = hook_dir.join("post-merge");
+    let snippet = format!(
+        "\n{POST_MERGE_HOOK_MARKER}\nif [ \"$(git rev-parse --abbrev-ref HEAD)\" = \"main\" ] && command -v assay >/dev/null 2>&1; then\n  (assay self-update --source \"{}\" --force >/dev/null 2>&1 &)\nfi\n",
+        source.display()
+    );
+    let existing = fs::read_to_string(&hook_path).unwrap_or_default();
+    if !existing.contains(POST_MERGE_HOOK_MARKER) {
+        let mut f = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&hook_path)?;
+        if existing.is_empty() {
+            writeln!(f, "#!/usr/bin/env bash")?;
+        }
+        write!(f, "{snippet}")?;
+        fs::set_permissions(&hook_path, fs::Permissions::from_mode(0o755))?;
+    }
+    Ok(hook_path)
+}

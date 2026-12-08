@@ -1,0 +1,669 @@
+import { useMemo, useState } from "react";
+import type {
+  CandidateDiffView,
+  DiffHunk,
+  HostCapabilities,
+  InlineSegment,
+  ReviewComment,
+} from "../types";
+import { parseMarkdownLinks } from "../lib/format";
+import { computeInlineDiff } from "../lib/inlineDiff";
+import { IconCheck, IconExternal, IconPlus, IconRefresh, IconX } from "./Icons";
+
+interface ComposerAnchor {
+  hunkId: string;
+  side: "before" | "after";
+  lang: "zh" | "en";
+  selectedQuote?: string;
+}
+
+interface ParsedLink {
+  text: string;
+  href: string;
+  lineStart?: number;
+  lineEnd?: number;
+}
+
+function extractRationaleLinks(rationale: string): ParsedLink[] {
+  const out: ParsedLink[] = [];
+  for (const part of parseMarkdownLinks(rationale)) {
+    if (part.kind === "link" && part.href) {
+      const m = /#L(\d+)(?:-L(\d+))?/i.exec(part.href);
+      out.push({
+        text: part.text,
+        href: part.href,
+        lineStart: m ? Number(m[1]) : undefined,
+        lineEnd: m ? Number(m[2] ?? m[1]) : undefined,
+      });
+    }
+  }
+  return out;
+}
+
+function matchLinksForHunk(hunk: DiffHunk, links: ParsedLink[], totalPromptHunks: number): ParsedLink[] {
+  if (links.length === 0) return [];
+  const isToolHunk = hunk.before_start === 0 && hunk.after_start === 0;
+  const labelLower = (hunk.section_label ?? "").toLowerCase();
+
+  if (isToolHunk) {
+    const matched = links.filter((l) => {
+      const hay = `${l.text} ${l.href}`.toLowerCase();
+      if (hay.includes("schema") || hay.includes("tool") || l.text.includes("工具")) {
+        return true;
+      }
+      const toolToken = labelLower.replace("工具 · ", "").split(".")[0]?.trim();
+      return Boolean(toolToken && toolToken.length >= 3 && hay.includes(toolToken));
+    });
+    return matched.slice(0, 2);
+  }
+
+  // Prompt hunk: first match explicit #L<n> line anchors within ±3 lines
+  const hStart = hunk.before_start;
+  const hEnd = hunk.before_start + Math.max(1, hunk.before_count) - 1;
+  const lineMatched = links.filter((l) => {
+    if (l.lineStart === undefined) return false;
+    const ls = l.lineStart;
+    const le = l.lineEnd ?? ls;
+    return le >= hStart - 3 && ls <= hEnd + 3;
+  });
+  if (lineMatched.length > 0) return lineMatched.slice(0, 2);
+
+  // If there's only one prompt hunk, attach prompt-related links directly to it
+  if (totalPromptHunks === 1) {
+    const promptLinks = links.filter((l) => {
+      const hay = `${l.text} ${l.href}`.toLowerCase();
+      return hay.includes("prompt") || hay.includes(".md") || l.text.includes("规则") || !hay.includes("schema");
+    });
+    return promptLinks.slice(0, 2);
+  }
+
+  return [];
+}
+
+interface DiffViewProps {
+  experimentId: string;
+  diffs: CandidateDiffView[];
+  reviews: ReviewComment[];
+  queuedReviewIds: Set<string>;
+  capabilities: HostCapabilities;
+  isWide: boolean;
+  bilingualWide: boolean;
+  onToggleBilingualWide: () => void;
+  onRetryTranslation: () => void;
+  onOpenLink: (url: string) => void;
+  onSubmitComment: (params: {
+    candidateId: string;
+    hunk: DiffHunk;
+    side: "before" | "after";
+    selectedQuote?: string;
+    body: string;
+    mode: "context" | "copy";
+  }) => Promise<void>;
+  onDeleteComment: (reviewId: string) => Promise<void>;
+}
+
+export function DiffView({
+  diffs,
+  reviews,
+  queuedReviewIds,
+  capabilities,
+  isWide,
+  bilingualWide,
+  onToggleBilingualWide,
+  onRetryTranslation,
+  onOpenLink,
+  onSubmitComment,
+  onDeleteComment,
+}: DiffViewProps) {
+  const [selectedCandidateIdx, setSelectedCandidateIdx] = useState(0);
+  // English original is EXPANDED by default; track only explicitly collapsed hunks.
+  const [collapsedOriginal, setCollapsedOriginal] = useState<Record<string, boolean>>({});
+  const [composerAnchor, setComposerAnchor] = useState<ComposerAnchor | null>(null);
+  const [draftText, setDraftText] = useState("");
+  const [submitting, setSubmitting] = useState(false);
+
+  const safeIdx = diffs.length > 0 ? Math.min(selectedCandidateIdx, diffs.length - 1) : 0;
+  const activeDiff = diffs.length > 0 ? diffs[safeIdx] : null;
+
+  const zhSegmentsByHunk = useMemo(() => {
+    const map = new Map<
+      string,
+      { beforeSegments: InlineSegment[]; afterSegments: InlineSegment[] }
+    >();
+    if (!activeDiff) return map;
+    for (const h of activeDiff.hunks) {
+      if (h.translation_status === "ready") {
+        map.set(h.hunk_id, computeInlineDiff(h.before_zh, h.after_zh));
+      }
+    }
+    return map;
+  }, [activeDiff]);
+
+  const rationaleLinks = useMemo(
+    () => (activeDiff ? extractRationaleLinks(activeDiff.rationale) : []),
+    [activeDiff],
+  );
+
+  if (!activeDiff) {
+    return (
+      <div className="as-empty" data-testid="diff-empty">
+        当前实验还没有 Prompt 候选改动。使用 <code>assay candidate create</code> 创建候选后，这里会自动展示中文 Diff。
+      </div>
+    );
+  }
+
+  const candidateReviews = reviews.filter((r) => r.candidate_id === activeDiff.candidate_id);
+  const submitMode: "context" | "copy" = capabilities.canUpdateContext ? "context" : "copy";
+  const promptHunkCount = activeDiff.hunks.filter((h) => h.before_start > 0 || h.after_start > 0).length;
+  const allHunksHaveExplicitNotes =
+    activeDiff.hunks.length > 0 && activeDiff.hunks.every((h) => Boolean(h.note?.trim()));
+  const inlineSingleRationale =
+    activeDiff.hunks.length === 1 && !activeDiff.hunks[0].note?.trim() && activeDiff.rationale.trim() !== "";
+  const showTopRationale =
+    activeDiff.rationale.trim() !== "" && !allHunksHaveExplicitNotes && !inlineSingleRationale;
+
+  const openComposerFor = (hunkId: string, side: "before" | "after", lang: "zh" | "en") => {
+    if (
+      composerAnchor &&
+      composerAnchor.hunkId === hunkId &&
+      composerAnchor.side === side &&
+      composerAnchor.lang === lang
+    ) {
+      setComposerAnchor(null);
+      return;
+    }
+    const sel =
+      typeof window !== "undefined" ? window.getSelection()?.toString().trim() ?? "" : "";
+    const selectedQuote = sel.length > 0 && sel.length <= 280 ? sel : undefined;
+    setComposerAnchor({ hunkId, side, lang, selectedQuote });
+    setDraftText("");
+  };
+
+  const handleSubmit = async (hunk: DiffHunk) => {
+    const trimmed = draftText.trim();
+    if (!trimmed || submitting || !composerAnchor) return;
+    setSubmitting(true);
+    try {
+      await onSubmitComment({
+        candidateId: activeDiff.candidate_id,
+        hunk,
+        side: composerAnchor.side,
+        selectedQuote: composerAnchor.selectedQuote,
+        body: trimmed,
+        mode: submitMode,
+      });
+      setDraftText("");
+      setComposerAnchor(null);
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const renderMarkdownText = (text: string) =>
+    parseMarkdownLinks(text).map((part, idx) =>
+      part.kind === "link" && part.href ? (
+        <button
+          key={idx}
+          type="button"
+          className="as-inline-link"
+          onClick={() => onOpenLink(part.href!)}
+        >
+          {part.text}
+        </button>
+      ) : (
+        <span key={idx}>{part.text}</span>
+      ),
+    );
+
+  // Filter any legacy oversized raw JSON strings defensively in case an older DB entry has one
+  const visibleOtherChanges = activeDiff.other_changes.filter((chg) => chg.length <= 160);
+
+  return (
+    <div className="as-diff-view" data-testid="diff-view">
+      {diffs.length > 1 && (
+        <div className="as-cand-strip" role="tablist" aria-label="Candidates">
+          {diffs.map((d, idx) => (
+            <button
+              key={d.candidate_id}
+              type="button"
+              role="tab"
+              aria-selected={idx === safeIdx}
+              className={`as-chip ${idx === safeIdx ? "is-active" : ""}`}
+              data-testid={`cand-tab-${idx}`}
+              onClick={() => {
+                setSelectedCandidateIdx(idx);
+                setComposerAnchor(null);
+              }}
+            >
+              <span>{d.label}</span>
+              <span className="as-delta">
+                <span className="as-delta-add">+{d.added_lines}</span>
+                <span className="as-delta-del">-{d.removed_lines}</span>
+              </span>
+            </button>
+          ))}
+        </div>
+      )}
+
+      <div className="as-meta-bar">
+        <div className="as-meta-left">
+          <span className="as-cand-title">{activeDiff.label}</span>
+          <span className="as-delta">
+            <span className="as-delta-add">+{activeDiff.added_lines}</span>
+            <span className="as-delta-del">-{activeDiff.removed_lines}</span>
+          </span>
+          {activeDiff.hunks.length > 1 && (
+            <span className="as-hunk-count" data-testid="hunk-count">
+              {activeDiff.hunks.length} 处改动
+            </span>
+          )}
+          {activeDiff.pending_translations > 0 && (
+            <span className="as-badge is-pending" data-testid="translation-pending-badge">
+              翻译中 ({activeDiff.pending_translations})
+            </span>
+          )}
+          {activeDiff.failed_translations > 0 && (
+            <button
+              type="button"
+              className="as-badge is-error as-badge-btn"
+              onClick={onRetryTranslation}
+              title="点击重试翻译失败的改动块"
+            >
+              <IconRefresh /> 翻译失败 · 重试
+            </button>
+          )}
+        </div>
+        {isWide && (
+          <button
+            type="button"
+            className="as-ghost-btn"
+            onClick={onToggleBilingualWide}
+            data-testid="toggle-bilingual-wide"
+          >
+            {bilingualWide ? "上下对照" : "双语并排"}
+          </button>
+        )}
+      </div>
+
+      {showTopRationale && (
+        <div className="as-rationale" data-testid="candidate-rationale">
+          {renderMarkdownText(activeDiff.rationale)}
+        </div>
+      )}
+
+      {visibleOtherChanges.length > 0 && (
+        <div className="as-other-changes">
+          {visibleOtherChanges.map((chg, i) => (
+            <span key={i} className="as-tag">
+              {chg}
+            </span>
+          ))}
+        </div>
+      )}
+
+      {activeDiff.hunks.length === 0 ? (
+        <div className="as-empty">此候选未修改系统提示词或工具描述正文。</div>
+      ) : (
+        <div className="as-hunks">
+          {activeDiff.hunks.map((hunk, hunkIdx) => {
+            const hasZh = hunk.translation_status === "ready";
+            const showOrig = !collapsedOriginal[hunk.hunk_id];
+            const isComposing = composerAnchor?.hunkId === hunk.hunk_id;
+            const hunkReviews = candidateReviews.filter((r) => r.hunk_id === hunk.hunk_id);
+            const zhInline = zhSegmentsByHunk.get(hunk.hunk_id) ?? {
+              beforeSegments: [],
+              afterSegments: [],
+            };
+            const primarySide: "before" | "after" =
+              (hasZh ? zhInline.afterSegments.length > 0 : hunk.after_segments.length > 0)
+                ? "after"
+                : "before";
+            const isToolHunk = hunk.before_start === 0 && hunk.after_start === 0;
+            const hunkLinks = matchLinksForHunk(hunk, rationaleLinks, promptHunkCount);
+            const hunkNote = hunk.note?.trim() || (inlineSingleRationale ? activeDiff.rationale.trim() : "");
+            const locText = isToolHunk
+              ? hunk.section_label || "工具 Schema"
+              : `L${hunk.before_start} → L${hunk.after_start}`;
+
+            return (
+              <section
+                key={hunk.hunk_id}
+                className="as-hunk-wrap"
+                data-testid={`hunk-${hunk.hunk_id}`}
+              >
+                {hunk.collapsed_before_lines > 0 && (
+                  <div className="as-collapsed-divider">
+                    <span>省略 {hunk.collapsed_before_lines} 行未改动上下文</span>
+                  </div>
+                )}
+
+                <div className="as-hunk-card">
+                  <header className="as-hunk-head">
+                    <div className="as-hunk-head-left">
+                      <span className="as-hunk-loc">
+                        {activeDiff.hunks.length > 1 ? `#${hunkIdx + 1} · ` : ""}
+                        {locText}
+                      </span>
+                      {!isToolHunk && hunk.section_label && (
+                        <span className="as-hunk-section" title={hunk.section_label}>
+                          {hunk.section_label}
+                        </span>
+                      )}
+                      {hunkLinks.map((lnk, li) => (
+                        <button
+                          key={li}
+                          type="button"
+                          className="as-hunk-src-link"
+                          data-testid={`hunk-link-${hunk.hunk_id}-${li}`}
+                          onClick={() => onOpenLink(lnk.href)}
+                          title={lnk.href}
+                        >
+                          <span>{lnk.text}</span>
+                          <IconExternal />
+                        </button>
+                      ))}
+                      {hunkReviews.length > 0 && (
+                        <span className="as-hunk-rev-badge">{hunkReviews.length} 评论</span>
+                      )}
+                    </div>
+                    <div className="as-hunk-actions">
+                      {hunk.translation_status === "pending" && (
+                        <span className="as-hunk-state">翻译中…</span>
+                      )}
+                      {hunk.translation_status === "failed" && (
+                        <button
+                          type="button"
+                          className="as-mini-btn is-error"
+                          onClick={onRetryTranslation}
+                        >
+                          重试译文
+                        </button>
+                      )}
+                      {hasZh && !(isWide && bilingualWide) && (
+                        <button
+                          type="button"
+                          className="as-mini-btn"
+                          data-testid={`toggle-orig-${hunk.hunk_id}`}
+                          onClick={() =>
+                            setCollapsedOriginal((prev) => ({
+                              ...prev,
+                              [hunk.hunk_id]: !prev[hunk.hunk_id],
+                            }))
+                          }
+                        >
+                          {showOrig ? "收起原文" : "展开原文"}
+                        </button>
+                      )}
+                    </div>
+                  </header>
+
+                  {hunkNote && (
+                    <div className="as-hunk-note" data-testid={`hunk-note-${hunk.hunk_id}`}>
+                      {renderMarkdownText(hunkNote)}
+                    </div>
+                  )}
+
+                  {isWide && bilingualWide && hasZh ? (
+                    <div className="as-bilingual-grid" data-testid="bilingual-grid">
+                      <div className="as-diff-col">
+                        <div className="as-col-label">中文译文</div>
+                        <UnifiedSegmentBlocks
+                          hunkId={hunk.hunk_id}
+                          lang="zh"
+                          beforeSegs={zhInline.beforeSegments}
+                          afterSegs={zhInline.afterSegments}
+                          mono={false}
+                          primaryTestIdSide={primarySide}
+                          activeAnchor={composerAnchor}
+                          onCommentBlock={(side) => openComposerFor(hunk.hunk_id, side, "zh")}
+                        />
+                      </div>
+                      <div className="as-diff-col">
+                        <div className="as-col-label">英文原文</div>
+                        <UnifiedSegmentBlocks
+                          hunkId={hunk.hunk_id}
+                          lang="en"
+                          beforeSegs={hunk.before_segments}
+                          afterSegs={hunk.after_segments}
+                          mono
+                          activeAnchor={composerAnchor}
+                          onCommentBlock={(side) => openComposerFor(hunk.hunk_id, side, "en")}
+                        />
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="as-unified-body" data-testid={`unified-body-${hunk.hunk_id}`}>
+                      {hasZh ? (
+                        <>
+                          <UnifiedSegmentBlocks
+                            hunkId={hunk.hunk_id}
+                            lang="zh"
+                            beforeSegs={zhInline.beforeSegments}
+                            afterSegs={zhInline.afterSegments}
+                            mono={false}
+                            primaryTestIdSide={primarySide}
+                            activeAnchor={composerAnchor}
+                            onCommentBlock={(side) => openComposerFor(hunk.hunk_id, side, "zh")}
+                          />
+                          {showOrig && (
+                            <div
+                              className="as-orig-drawer"
+                              data-testid={`orig-drawer-${hunk.hunk_id}`}
+                            >
+                              <div className="as-col-label">英文原文</div>
+                              <UnifiedSegmentBlocks
+                                hunkId={hunk.hunk_id}
+                                lang="en"
+                                beforeSegs={hunk.before_segments}
+                                afterSegs={hunk.after_segments}
+                                mono
+                                activeAnchor={composerAnchor}
+                                onCommentBlock={(side) =>
+                                  openComposerFor(hunk.hunk_id, side, "en")
+                                }
+                              />
+                            </div>
+                          )}
+                        </>
+                      ) : (
+                        <UnifiedSegmentBlocks
+                          hunkId={hunk.hunk_id}
+                          lang="en"
+                          beforeSegs={hunk.before_segments}
+                          afterSegs={hunk.after_segments}
+                          mono
+                          primaryTestIdSide={primarySide}
+                          activeAnchor={composerAnchor}
+                          onCommentBlock={(side) => openComposerFor(hunk.hunk_id, side, "en")}
+                        />
+                      )}
+                    </div>
+                  )}
+
+                  {isComposing && composerAnchor && (
+                    <div className="as-composer" data-testid={`comment-composer-${hunk.hunk_id}`}>
+                      <div className="as-composer-anchor">
+                        <span>
+                          {locText} · {composerAnchor.side === "after" ? "改动后" : "改动前"}
+                        </span>
+                        {composerAnchor.selectedQuote && (
+                          <span className="as-composer-quote" title={composerAnchor.selectedQuote}>
+                            「{composerAnchor.selectedQuote}」
+                          </span>
+                        )}
+                      </div>
+                      <textarea
+                        className="as-textarea"
+                        data-testid={`comment-input-${hunk.hunk_id}`}
+                        rows={2}
+                        autoFocus
+                        placeholder={
+                          submitMode === "context"
+                            ? "写下评论（⌘+Enter 加入对话）…"
+                            : "写下评论（⌘+Enter 添加）…"
+                        }
+                        value={draftText}
+                        onChange={(e) => setDraftText(e.target.value)}
+                        onKeyDown={(e) => {
+                          if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+                            e.preventDefault();
+                            void handleSubmit(hunk);
+                          } else if (e.key === "Escape") {
+                            setComposerAnchor(null);
+                          }
+                        }}
+                      />
+                      <div className="as-composer-actions">
+                        <button
+                          type="button"
+                          className="as-ghost-btn"
+                          onClick={() => setComposerAnchor(null)}
+                        >
+                          <IconX /> 取消
+                        </button>
+                        <div className="as-composer-submit">
+                          {submitMode === "context" ? (
+                            <button
+                              type="button"
+                              className="as-btn-primary"
+                              data-testid={`btn-add-context-${hunk.hunk_id}`}
+                              disabled={!draftText.trim() || submitting}
+                              onClick={() => void handleSubmit(hunk)}
+                            >
+                              <IconPlus /> 加入对话
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              className="as-btn-primary"
+                              data-testid={`btn-copy-review-${hunk.hunk_id}`}
+                              disabled={!draftText.trim() || submitting}
+                              onClick={() => void handleSubmit(hunk)}
+                            >
+                              <IconCheck /> 添加评论
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  )}
+
+                  {hunkReviews.length > 0 && (
+                    <div className="as-review-list" data-testid={`review-list-${hunk.hunk_id}`}>
+                      {hunkReviews.map((rev) => {
+                        const inQueue = queuedReviewIds.has(rev.id);
+                        return (
+                          <div key={rev.id} className="as-review-item">
+                            <span className="as-review-body">{rev.body}</span>
+                            {inQueue && <span className="as-review-queued">已加入对话</span>}
+                            <button
+                              type="button"
+                              className="as-review-del"
+                              aria-label="删除评论"
+                              title="删除评论"
+                              onClick={() => void onDeleteComment(rev.id)}
+                            >
+                              <IconX />
+                            </button>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              </section>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function renderInlineCode(text: string) {
+  const parts = text.split(/(`[^`]+`)/g);
+  return parts.map((part, idx) =>
+    part.startsWith("`") && part.endsWith("`") && part.length >= 2 ? (
+      <code key={idx} className="as-inline-code">
+        {part.slice(1, -1)}
+      </code>
+    ) : (
+      <span key={idx}>{part}</span>
+    ),
+  );
+}
+
+function UnifiedSegmentBlocks({
+  hunkId,
+  lang,
+  beforeSegs,
+  afterSegs,
+  mono,
+  primaryTestIdSide,
+  activeAnchor,
+  onCommentBlock,
+}: {
+  hunkId: string;
+  lang: "zh" | "en";
+  beforeSegs: InlineSegment[];
+  afterSegs: InlineSegment[];
+  mono: boolean;
+  primaryTestIdSide?: "before" | "after";
+  activeAnchor: ComposerAnchor | null;
+  onCommentBlock: (side: "before" | "after") => void;
+}) {
+  const renderBlock = (side: "before" | "after", segs: InlineSegment[]) => {
+    if (segs.length === 0) return null;
+    const isSelected =
+      activeAnchor?.hunkId === hunkId &&
+      activeAnchor.side === side &&
+      activeAnchor.lang === lang;
+    const testId =
+      primaryTestIdSide === side
+        ? `open-comment-${hunkId}`
+        : `gutter-comment-${hunkId}-${lang}-${side}`;
+    const wordClass = side === "before" ? "as-word-del" : "as-word-add";
+    const matchKind = side === "before" ? "delete" : "insert";
+
+    return (
+      <div
+        className={`as-diff-block ${side === "before" ? "is-del" : "is-add"} ${isSelected ? "is-selected" : ""}`}
+      >
+        <button
+          type="button"
+          className={`as-gutter-btn ${isSelected ? "is-active" : ""}`}
+          data-testid={testId}
+          aria-label={`评论此${side === "before" ? "改动前" : "改动后"}块`}
+          title="在此处添加评论"
+          onClick={() => onCommentBlock(side)}
+        >
+          <IconPlus />
+        </button>
+        <span className="as-diff-marker" aria-hidden="true">
+          {side === "before" ? "−" : "+"}
+        </span>
+        <div
+          className={`as-diff-text ${mono ? "is-mono" : ""}`}
+          data-testid={`diff-text-${hunkId}-${lang}-${side}`}
+        >
+          {segs.map((seg, i) =>
+            seg.kind === matchKind ? (
+              <mark key={i} className={wordClass}>
+                {mono ? seg.text : renderInlineCode(seg.text)}
+              </mark>
+            ) : (
+              <span key={i}>{mono ? seg.text : renderInlineCode(seg.text)}</span>
+            ),
+          )}
+        </div>
+      </div>
+    );
+  };
+
+  return (
+    <div className="as-diff-blocks">
+      {renderBlock("before", beforeSegs)}
+      {renderBlock("after", afterSegs)}
+    </div>
+  );
+}

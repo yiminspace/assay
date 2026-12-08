@@ -1,0 +1,31 @@
+# Example Assay configuration (~/.config/assay/config.toml)
+# Never put plaintext API keys here; reference env vars or credential commands instead.
+
+[translate]
+base_url = "https://api.example.com/v1"
+model = "deepseek-v4.1-flash"
+api = "chat"            # "chat" or "responses"
+thinking = "disabled"   # "disabled" or "default"
+auth = "env"            # "env", "command", or "none"
+api_key_env = "ASSAY_TRANSLATE_API_KEY"
+timeout_seconds = 30
+# Example command-based credential resolver (mutually exclusive with api_key_env):
+# auth = "command"
+# credential_command = ["/usr/local/bin/my-cred-helper", "print-token"]
+
+[sources.custom-logs]
+url_patterns = ["https://logs.example.com/*"]
+fetch_command = ["my-log-cli", "get", "{ref}", "--profile", "{profile}", "--format", "json"]
+link_command = ["my-log-cli", "link", "--profile", "{profile}", "--log-id", "{log_id}"]
+session_link_command = ["my-log-cli", "link", "--profile", "{profile}", "--session", "{session_id}"]
+default_replay_session_id = "00000000-0000-4000-8000-000000000000"
+
+[targets.openai]
+base_url = "https://api.openai.com/v1"
+api_key_env = "OPENAI_API_KEY"
+timeout_seconds = 120
+
+[targets.dynamic-dev]
+# Dynamic target resolver must print JSON: {"base_url": "...", "api_key": "...", "headers": {...}}
+resolve_command = ["/usr/local/bin/my-env-helper", "resolve", "--env", "dev", "--json"]
+timeout_seconds = 120
