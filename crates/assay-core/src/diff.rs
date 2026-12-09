@@ -119,7 +119,8 @@ pub fn compute_prompt_hunks(
 
         let before_str = before_lines.join("\n");
         let after_str = after_lines.join("\n");
-        if before_str == after_str {
+        if before_str == after_str || (before_str.trim().is_empty() && after_str.trim().is_empty())
+        {
             continue;
         }
         total_added += group_added;
@@ -364,9 +365,10 @@ fn push_tool_field_hunks(
     let norm_after = ensure_trailing_newline(&after_str);
     let diff = TextDiff::from_lines(norm_before.as_ref(), norm_after.as_ref());
     let groups = diff.grouped_ops(0);
+    let initial_hunk_count = hunks.len();
     let mut prev_old_end = 0usize;
 
-    for (g_idx, group) in groups.into_iter().enumerate() {
+    for group in groups {
         let mut before_lines = Vec::new();
         let mut after_lines = Vec::new();
         let mut before_start = usize::MAX;
@@ -392,7 +394,9 @@ fn push_tool_field_hunks(
 
         let before_hunk = before_lines.join("\n");
         let after_hunk = after_lines.join("\n");
-        if before_hunk == after_hunk {
+        if before_hunk == after_hunk
+            || (before_hunk.trim().is_empty() && after_hunk.trim().is_empty())
+        {
             continue;
         }
 
@@ -401,7 +405,7 @@ fn push_tool_field_hunks(
         } else {
             before_start
         };
-        let collapsed_before_lines = if g_idx == 0 {
+        let collapsed_before_lines = if hunks.len() == initial_hunk_count {
             0
         } else {
             resolved_before_start.saturating_sub(prev_old_end + 1)

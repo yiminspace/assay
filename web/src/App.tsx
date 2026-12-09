@@ -46,6 +46,7 @@ export default function App() {
   activeCandRef.current = activeCandId;
   const detailRef = useRef<ExperimentDetail | null>(null);
   detailRef.current = detail;
+  const expReqSeqRef = useRef(0);
   const tabRef = useRef<"diff" | "runs">("diff");
   tabRef.current = tab;
   const switcherRef = useRef<HTMLDivElement | null>(null);
@@ -217,15 +218,18 @@ export default function App() {
       tabRef.current = urlTab;
       setTab(urlTab);
       if (urlExpId && urlExpId !== activeExpRef.current) {
+        const reqSeq = ++expReqSeqRef.current;
         activeExpRef.current = urlExpId;
         activeCandRef.current = urlCandId;
+        detailRef.current = null;
         setActiveExpId(urlExpId);
         setActiveCandId(urlCandId);
         void transport
           .getExperiment(urlExpId)
           .then((next) => {
-            if (activeExpRef.current === urlExpId) {
-              const resolvedCand = resolveCandidateId(next, urlCandId);
+            if (reqSeq === expReqSeqRef.current && activeExpRef.current === urlExpId) {
+              const latestCand = activeCandRef.current;
+              const resolvedCand = resolveCandidateId(next, latestCand);
               activeCandRef.current = resolvedCand;
               detailRef.current = next;
               setActiveCandId(resolvedCand);
@@ -233,14 +237,17 @@ export default function App() {
             }
           })
           .catch(() => {
-            if (activeExpRef.current === urlExpId) {
+            if (reqSeq === expReqSeqRef.current && activeExpRef.current === urlExpId) {
               showToast("加载实验失败");
             }
           });
-      } else {
+      } else if (detailRef.current && detailRef.current.experiment.id === urlExpId) {
         const resolvedCand = resolveCandidateId(detailRef.current, urlCandId);
         activeCandRef.current = resolvedCand;
         setActiveCandId(resolvedCand);
+      } else {
+        activeCandRef.current = urlCandId;
+        setActiveCandId(urlCandId);
       }
     };
     window.addEventListener("popstate", onPopState);
@@ -248,16 +255,18 @@ export default function App() {
   }, [capabilities.isMcpApp, transport, showToast]);
 
   const handleSelectExperiment = async (expId: string) => {
+    const reqSeq = ++expReqSeqRef.current;
     activeExpRef.current = expId;
     activeCandRef.current = null;
+    detailRef.current = null;
     setActiveExpId(expId);
     setActiveCandId(null);
     setSwitcherOpen(false);
     syncBrowserUrl(expId, tabRef.current, null, "push");
     try {
       const next = await transport.getExperiment(expId);
-      if (activeExpRef.current === expId) {
-        const resolvedCand = resolveCandidateId(next, null);
+      if (reqSeq === expReqSeqRef.current && activeExpRef.current === expId) {
+        const resolvedCand = resolveCandidateId(next, activeCandRef.current);
         const urlCand = next.diffs.length > 1 ? resolvedCand : null;
         activeCandRef.current = resolvedCand;
         detailRef.current = next;
@@ -266,7 +275,7 @@ export default function App() {
         syncBrowserUrl(expId, tabRef.current, urlCand, "replace");
       }
     } catch {
-      if (activeExpRef.current === expId) {
+      if (reqSeq === expReqSeqRef.current && activeExpRef.current === expId) {
         showToast("加载实验失败");
       }
     }

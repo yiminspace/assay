@@ -605,7 +605,7 @@ def test_browser_pure_add_no_mark_oversized_clamp_and_candidate_url() -> None:
         # Pure addition block has NO word-level <mark> highlights
         assert page.locator('[data-testid="diff-text-hunk_1-en-after"] mark.as-word-add').count() == 0
 
-        # Oversized hunk (>14 lines) is clamped by default and expands/collapses cleanly
+        # Oversized hunk (>18 lines) is clamped by default and expands/collapses cleanly
         expand_btn = page.locator('[data-testid="toggle-expand-hunk_1"]')
         expand_btn.wait_for()
         clamped_h = page.locator('[data-testid="hunk-hunk_1"]').bounding_box()["height"]
@@ -613,6 +613,9 @@ def test_browser_pure_add_no_mark_oversized_clamp_and_candidate_url() -> None:
         expanded_h = page.locator('[data-testid="hunk-hunk_1"]').bounding_box()["height"]
         assert expanded_h > clamped_h + 80
         assert "收起长改动" in expand_btn.inner_text()
+        expand_btn.click()
+        reclamped_h = page.locator('[data-testid="hunk-hunk_1"]').bounding_box()["height"]
+        assert abs(reclamped_h - clamped_h) <= 4
 
         # Switching to v1 updates URL & browser Back restores v2
         page.click('[data-testid="cand-tab-0"]')

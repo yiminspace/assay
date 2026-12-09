@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import type {
   CandidateDiffView,
   DiffHunk,
@@ -138,6 +138,12 @@ export function DiffView({
     return diffs.length - 1;
   }, [diffs, selectedCandidateId]);
   const activeDiff = diffs.length > 0 ? diffs[resolvedIdx] : null;
+  const activeCandidateId = activeDiff?.candidate_id ?? null;
+
+  useEffect(() => {
+    setComposerAnchor(null);
+    setDraftText("");
+  }, [activeCandidateId]);
 
   const zhSegmentsByHunk = useMemo(() => {
     const map = new Map<
@@ -351,7 +357,7 @@ export function DiffView({
               hunk.before_zh.length,
               hunk.after_zh.length,
             );
-            const isOversized = maxLines > 14 || maxChars > 1400;
+            const isOversized = maxLines > 18 || maxChars > 1400;
             const largeKey = `${activeDiff.candidate_id}:${hunk.hunk_id}`;
             const isClamped = isOversized && !expandedLargeHunks[largeKey];
 
@@ -525,7 +531,11 @@ export function DiffView({
                         }))
                       }
                     >
-                      {isClamped ? `展开全部（共 ${maxLines} 行）` : "收起长改动"}
+                      {isClamped
+                        ? maxLines > 18
+                          ? `展开全部（共 ${maxLines} 行）`
+                          : "展开长改动"
+                        : "收起长改动"}
                     </button>
                   )}
 
