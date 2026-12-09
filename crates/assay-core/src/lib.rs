@@ -10,10 +10,13 @@ pub use assertions::evaluate_assertions;
 pub use canonical::{
     apply_candidate_patch, delete_dot_path, extract_prompt_text, extract_response_summary,
     extract_run_messages, flatten_message_content, normalize_source_json, parse_cli_value,
-    set_dot_path, set_prompt_text,
+    resolve_candidate_base_request, set_dot_path, set_prompt_text,
 };
 pub use config::{AssayConfig, SourceProviderConfig, TargetProviderConfig, TranslateConfig};
-pub use diff::{build_candidate_diff_view, compute_hunk_hash, compute_prompt_hunks};
+pub use diff::{
+    build_candidate_diff_view, build_candidate_diff_view_against, compute_hunk_hash,
+    compute_prompt_hunks,
+};
 pub use error::{AssayError, Result};
 pub use models::*;
 pub use paths::{AssayPaths, expand_tilde};

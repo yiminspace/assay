@@ -7,7 +7,8 @@ use assay_core::{
     AssayError, AssertionOutcome, Candidate, CandidateDiffView, CandidatePatch, CanonicalRequest,
     Experiment, ExperimentDetail, ExperimentSummary, ResponseSummary, Result, ReviewComment,
     ReviewIntent, RunDetail, RunRecord, Scenario, TranslationEntry, TranslationStatus,
-    build_candidate_diff_view, extract_run_messages, now_iso,
+    build_candidate_diff_view_against, extract_run_messages, now_iso,
+    resolve_candidate_base_request,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
@@ -820,11 +821,21 @@ impl AssayStore {
         let runs = self.list_runs(experiment_id)?;
         let reviews = self.list_reviews(experiment_id)?;
 
+        // Resolve each candidate's effective diff base (parent chain if parent_id is set, else experiment baseline)
+        let resolved_bases: Vec<_> = candidates
+            .iter()
+            .map(|cand| {
+                resolve_candidate_base_request(&experiment.baseline, &candidates, cand)
+                    .unwrap_or_else(|_| (experiment.baseline.clone(), None))
+            })
+            .collect();
+
         // Collect all hunk hashes across candidates in one pass
         let empty = HashMap::new();
         let mut hashes = Vec::new();
-        for cand in &candidates {
-            let preview = build_candidate_diff_view(&experiment.baseline, cand, &empty);
+        for (cand, (base_req, base_label)) in candidates.iter().zip(resolved_bases.iter()) {
+            let preview =
+                build_candidate_diff_view_against(base_req, cand, &empty, base_label.clone());
             for h in preview.hunks {
                 hashes.push(h.content_hash);
             }
@@ -832,7 +843,10 @@ impl AssayStore {
         let translations = self.get_translations_map(&hashes)?;
         let diffs: Vec<CandidateDiffView> = candidates
             .iter()
-            .map(|c| build_candidate_diff_view(&experiment.baseline, c, &translations))
+            .zip(resolved_bases)
+            .map(|(c, (base_req, base_label))| {
+                build_candidate_diff_view_against(&base_req, c, &translations, base_label)
+            })
             .collect();
 
         Ok(ExperimentDetail {

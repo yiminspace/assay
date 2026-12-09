@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use assay_core::{
     AssayConfig, AssayError, AssayPaths, AssertionSpec, Candidate, CandidatePatch, Experiment,
     Result, ReviewComment, ReviewIntent, RunRecord, Scenario, TranslationStatus, new_id, now_iso,
-    parse_cli_value,
+    parse_cli_value, resolve_candidate_base_request,
 };
 use assay_replay::{
     ReplayOptions, build_continuation_request, execute_replay, fetch_source_request,
@@ -657,11 +657,16 @@ async fn handle_candidate(
             } else {
                 c.rationale
             };
+            let resolved_parent_id = if let Some(ref pref) = c.parent {
+                Some(store.find_candidate(&c.experiment_id, pref)?.id)
+            } else {
+                None
+            };
             let cand = Candidate {
                 id: new_id("cand"),
                 experiment_id: c.experiment_id.clone(),
                 label: c.label,
-                parent_id: c.parent,
+                parent_id: resolved_parent_id,
                 patch,
                 rationale,
                 created_at: now_iso(),
@@ -736,15 +741,18 @@ fn handle_scenario(cmd: ScenarioSub, store: &AssayStore) -> Result<()> {
 
 async fn handle_run(cmd: RunCmd, config: &AssayConfig, store: &AssayStore) -> Result<()> {
     let exp = store.get_experiment(&cmd.experiment_id)?;
-    let (cand_id, cand_label, cand_patch) = if cmd.candidate == "baseline" {
+    let (cand_id, cand_label, base_request, cand_patch) = if cmd.candidate == "baseline" {
         (
             "baseline".to_string(),
             "baseline".to_string(),
+            exp.baseline.clone(),
             CandidatePatch::default(),
         )
     } else {
+        let all_candidates = store.list_candidates(&cmd.experiment_id)?;
         let c = store.find_candidate(&cmd.experiment_id, &cmd.candidate)?;
-        (c.id, c.label, c.patch)
+        let (parent_req, _) = resolve_candidate_base_request(&exp.baseline, &all_candidates, &c)?;
+        (c.id, c.label, parent_req, c.patch)
     };
 
     let scenario = if let Some(ref sref) = cmd.scenario {
@@ -802,7 +810,7 @@ async fn handle_run(cmd: RunCmd, config: &AssayConfig, store: &AssayStore) -> Re
     let mut runs = Vec::new();
     for _ in 0..cmd.repeat.max(1) {
         let exec = execute_replay(
-            &exp.baseline,
+            &base_request,
             &target,
             &ReplayOptions {
                 path_override: cmd.path.clone(),

@@ -1,9 +1,11 @@
+use std::collections::HashSet;
+
 use serde_json::{Map, Value, json};
 
 use crate::error::{AssayError, Result};
 use crate::models::{
-    ApiKind, CandidatePatch, CanonicalRequest, ResponseSummary, RunMessageItem, ToolCallSummary,
-    UsageSummary,
+    ApiKind, Candidate, CandidatePatch, CanonicalRequest, ResponseSummary, RunMessageItem,
+    ToolCallSummary, UsageSummary,
 };
 
 const RESPONSES_PARAM_KEYS: &[&str] = &[
@@ -198,6 +200,64 @@ pub fn apply_candidate_patch(
     }
 
     Ok(next)
+}
+
+/// Resolve the effective base request for a candidate by applying any ancestor
+/// candidate patches (`parent_id` chain) in root-to-parent order on top of
+/// `baseline`. Returns `(parent_request, direct_parent_label)`.
+pub fn resolve_candidate_base_request(
+    baseline: &CanonicalRequest,
+    candidates: &[Candidate],
+    candidate: &Candidate,
+) -> Result<(CanonicalRequest, Option<String>)> {
+    let Some(mut cur_ref) = candidate
+        .parent_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok((baseline.clone(), None));
+    };
+
+    let mut visited = HashSet::new();
+    visited.insert(candidate.id.clone());
+    let mut chain: Vec<&Candidate> = Vec::new();
+    let mut direct_parent_label: Option<String> = None;
+
+    loop {
+        let parent = candidates
+            .iter()
+            .find(|c| c.id == cur_ref || c.label == cur_ref)
+            .ok_or_else(|| {
+                AssayError::NotFound(format!("parent candidate '{cur_ref}' not found"))
+            })?;
+        if !visited.insert(parent.id.clone()) {
+            return Err(AssayError::Validation(format!(
+                "cycle detected in candidate parent chain at '{}'",
+                parent.id
+            )));
+        }
+        if direct_parent_label.is_none() {
+            direct_parent_label = Some(parent.label.clone());
+        }
+        chain.push(parent);
+        match parent
+            .parent_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(next_ref) => cur_ref = next_ref,
+            None => break,
+        }
+    }
+
+    chain.reverse();
+    let mut req = baseline.clone();
+    for anc in chain {
+        req = apply_candidate_patch(&req, &anc.patch)?;
+    }
+    Ok((req, direct_parent_label))
 }
 
 pub fn extract_prompt_text(req: &CanonicalRequest) -> String {
