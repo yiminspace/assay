@@ -36,9 +36,47 @@ export default function App() {
   );
   const activeExpRef = useRef<string | null>(null);
   activeExpRef.current = activeExpId;
+  const tabRef = useRef<"diff" | "runs">("diff");
+  tabRef.current = tab;
   const switcherRef = useRef<HTMLDivElement | null>(null);
 
   const isWide = viewportWidth >= 900;
+
+  const syncBrowserUrl = useCallback(
+    (nextExpId: string | null, nextTab: "diff" | "runs", historyMode: "replace" | "push") => {
+      if (
+        capabilities.isMcpApp ||
+        typeof window === "undefined" ||
+        !window.location.protocol.startsWith("http")
+      ) {
+        return;
+      }
+      try {
+        const url = new URL(window.location.href);
+        if (nextExpId) {
+          url.searchParams.set("experiment", nextExpId);
+        } else {
+          url.searchParams.delete("experiment");
+        }
+        if (nextTab === "runs") {
+          url.searchParams.set("tab", "runs");
+        } else {
+          url.searchParams.delete("tab");
+        }
+        const nextRelative = `${url.pathname}${url.search}${url.hash}`;
+        const curRelative = `${window.location.pathname}${window.location.search}${window.location.hash}`;
+        if (nextRelative === curRelative) return;
+        if (historyMode === "push") {
+          window.history.pushState(null, "", nextRelative);
+        } else {
+          window.history.replaceState(null, "", nextRelative);
+        }
+      } catch {
+        // Ignore restricted history API in sandboxed frames
+      }
+    },
+    [capabilities.isMcpApp],
+  );
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -47,26 +85,32 @@ export default function App() {
     }, 2600);
   }, []);
 
-  const applyPayload = useCallback((payload: InitialStatePayload) => {
-    setLoading(false);
-    if (payload.conversation_id !== undefined) {
-      setConversationId(payload.conversation_id ?? null);
-    }
-    if (payload.translation_configured !== undefined) {
-      setTranslationConfigured(Boolean(payload.translation_configured));
-    }
-    setExperiments(payload.experiments ?? []);
-    if (payload.tab === "diff" || payload.tab === "runs") {
-      setTab(payload.tab);
-    }
-    const nextId =
-      payload.active_experiment_id ??
-      payload.detail?.experiment.id ??
-      payload.experiments?.[0]?.id ??
-      null;
-    setActiveExpId(nextId);
-    setDetail(payload.detail ?? null);
-  }, []);
+  const applyPayload = useCallback(
+    (payload: InitialStatePayload) => {
+      setLoading(false);
+      if (payload.conversation_id !== undefined) {
+        setConversationId(payload.conversation_id ?? null);
+      }
+      if (payload.translation_configured !== undefined) {
+        setTranslationConfigured(Boolean(payload.translation_configured));
+      }
+      setExperiments(payload.experiments ?? []);
+      const nextTab: "diff" | "runs" =
+        payload.tab === "runs" ? "runs" : payload.tab === "diff" ? "diff" : tabRef.current;
+      if (payload.tab === "diff" || payload.tab === "runs") {
+        setTab(payload.tab);
+      }
+      const nextId =
+        payload.active_experiment_id ??
+        payload.detail?.experiment.id ??
+        payload.experiments?.[0]?.id ??
+        null;
+      setActiveExpId(nextId);
+      setDetail(payload.detail ?? null);
+      syncBrowserUrl(nextId, nextTab, "replace");
+    },
+    [syncBrowserUrl],
+  );
 
   const refreshActiveExperiment = useCallback(
     async (expId: string) => {
@@ -123,9 +167,26 @@ export default function App() {
     return () => clearInterval(timer);
   }, [hasPendingTranslation, activeExpId, refreshActiveExperiment]);
 
+  useEffect(() => {
+    if (capabilities.isMcpApp || typeof window === "undefined") return;
+    const onPopState = () => {
+      const params = new URLSearchParams(window.location.search);
+      const urlExpId = params.get("experiment");
+      const urlTab: "diff" | "runs" = params.get("tab") === "runs" ? "runs" : "diff";
+      setTab(urlTab);
+      if (urlExpId && urlExpId !== activeExpRef.current) {
+        setActiveExpId(urlExpId);
+        void refreshActiveExperiment(urlExpId);
+      }
+    };
+    window.addEventListener("popstate", onPopState);
+    return () => window.removeEventListener("popstate", onPopState);
+  }, [capabilities.isMcpApp, refreshActiveExperiment]);
+
   const handleSelectExperiment = async (expId: string) => {
     setActiveExpId(expId);
     setSwitcherOpen(false);
+    syncBrowserUrl(expId, tabRef.current, "push");
     try {
       const next = await transport.getExperiment(expId);
       if (activeExpRef.current === expId) {
@@ -136,6 +197,11 @@ export default function App() {
     }
   };
 
+  const handleSelectTab = (nextTab: "diff" | "runs") => {
+    setTab(nextTab);
+    syncBrowserUrl(activeExpRef.current, nextTab, "push");
+  };
+
   const handleUnpin = async (expId: string) => {
     if (!conversationId) return;
     try {
@@ -144,6 +210,7 @@ export default function App() {
       if (activeExpId === expId) {
         const nextId = remaining[0]?.id ?? null;
         setActiveExpId(nextId);
+        syncBrowserUrl(nextId, tabRef.current, "replace");
         if (nextId) {
           setDetail(await transport.getExperiment(nextId));
         } else {
@@ -378,7 +445,7 @@ export default function App() {
               aria-selected={tab === "diff"}
               className={`as-tab-btn ${tab === "diff" ? "is-active" : ""}`}
               data-testid="tab-diff"
-              onClick={() => setTab("diff")}
+              onClick={() => handleSelectTab("diff")}
             >
               改动
             </button>
@@ -388,7 +455,7 @@ export default function App() {
               aria-selected={tab === "runs"}
               className={`as-tab-btn ${tab === "runs" ? "is-active" : ""}`}
               data-testid="tab-runs"
-              onClick={() => setTab("runs")}
+              onClick={() => handleSelectTab("runs")}
             >
               运行{runCount > 0 ? ` (${runCount})` : ""}
             </button>

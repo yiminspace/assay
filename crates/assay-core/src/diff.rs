@@ -265,6 +265,7 @@ fn push_tool_hunk(
     section_label: String,
     before_str: String,
     after_str: String,
+    collapsed_before_lines: usize,
 ) {
     let idx = start_index + hunks.len();
     let content_hash = compute_hunk_hash(&before_str, &after_str);
@@ -292,7 +293,7 @@ fn push_tool_hunk(
         before_count: before_cnt,
         after_start: 0,
         after_count: after_cnt,
-        collapsed_before_lines: 0,
+        collapsed_before_lines,
         before: before_str,
         after: after_str,
         before_segments,
@@ -304,6 +305,108 @@ fn push_tool_hunk(
         section_label: Some(section_label),
         note: None,
     });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_tool_field_hunks(
+    hunks: &mut Vec<DiffHunk>,
+    added: &mut usize,
+    removed: &mut usize,
+    translations: &HashMap<String, TranslationEntry>,
+    start_index: usize,
+    base_label: String,
+    before_str: String,
+    after_str: String,
+) {
+    if before_str.is_empty()
+        || after_str.is_empty()
+        || (!before_str.contains('\n') && !after_str.contains('\n'))
+    {
+        push_tool_hunk(
+            hunks,
+            added,
+            removed,
+            translations,
+            start_index,
+            base_label,
+            before_str,
+            after_str,
+            0,
+        );
+        return;
+    }
+
+    let total_before_lines = before_str.lines().count().max(1);
+    let total_after_lines = after_str.lines().count().max(1);
+    let diff = TextDiff::from_lines(&before_str, &after_str);
+    let groups = diff.grouped_ops(0);
+    let mut prev_old_end = 0usize;
+
+    for (g_idx, group) in groups.into_iter().enumerate() {
+        let mut before_lines = Vec::new();
+        let mut after_lines = Vec::new();
+        let mut before_start = usize::MAX;
+        let mut old_end = 0usize;
+
+        for op in &group {
+            let old_r = op.old_range();
+            before_start = before_start.min(old_r.start + 1);
+            old_end = old_end.max(old_r.end);
+
+            for change in diff.iter_changes(op) {
+                let line = change.value().trim_end_matches('\n');
+                match change.tag() {
+                    ChangeTag::Delete => before_lines.push(line.to_string()),
+                    ChangeTag::Insert => after_lines.push(line.to_string()),
+                    ChangeTag::Equal => {
+                        before_lines.push(line.to_string());
+                        after_lines.push(line.to_string());
+                    }
+                }
+            }
+        }
+
+        if before_lines.is_empty() && after_lines.is_empty() {
+            continue;
+        }
+
+        let resolved_before_start = if before_start == usize::MAX {
+            1
+        } else {
+            before_start
+        };
+        let collapsed_before_lines = if g_idx == 0 {
+            0
+        } else {
+            resolved_before_start.saturating_sub(prev_old_end + 1)
+        };
+        prev_old_end = old_end;
+
+        let is_partial =
+            before_lines.len() < total_before_lines || after_lines.len() < total_after_lines;
+        let label = if is_partial {
+            if before_lines.len() > 1 {
+                let end_line = resolved_before_start + before_lines.len() - 1;
+                format!("{base_label} · L{resolved_before_start}-L{end_line}")
+            } else {
+                format!("{base_label} · L{resolved_before_start}")
+            }
+        } else {
+            base_label.clone()
+        };
+
+        push_tool_hunk(
+            hunks,
+            added,
+            removed,
+            translations,
+            start_index,
+            label,
+            before_lines.join("\n"),
+            after_lines.join("\n"),
+            collapsed_before_lines,
+        );
+    }
 }
 
 fn compute_tool_schema_hunks(
@@ -353,6 +456,7 @@ fn compute_tool_schema_hunks(
                 format!("工具 · {name}（新增）"),
                 String::new(),
                 render_schema_value(cand_tool),
+                0,
             );
             continue;
         };
@@ -363,7 +467,7 @@ fn compute_tool_schema_hunks(
         collect_changed_tool_fields(base_tool, cand_tool, "", &mut diffs);
         for (field_path, before_str, after_str) in diffs {
             let short = shorten_tool_field_path(&field_path);
-            push_tool_hunk(
+            push_tool_field_hunks(
                 &mut hunks,
                 &mut added,
                 &mut removed,
@@ -390,6 +494,7 @@ fn compute_tool_schema_hunks(
                 format!("工具 · {name}（移除）"),
                 render_schema_value(base_tool),
                 String::new(),
+                0,
             );
         }
     }
@@ -709,5 +814,53 @@ mod tests {
         );
         assert!(labels.iter().any(|l| l == "工具 · new_tool（新增）"));
         assert!(labels.iter().any(|l| l == "工具 · legacy_tool（移除）"));
+    }
+
+    #[test]
+    fn line_diffs_multiline_tool_description_instead_of_dumping_entire_field() {
+        let baseline = CanonicalRequest {
+            api_kind: ApiKind::Responses,
+            model: "gpt-test".into(),
+            body: json!({
+                "instructions": "Keep same prompt.",
+                "tools": [
+                    {
+                        "type": "function",
+                        "name": "make_plan",
+                        "description": "Line 1 overview.\nLine 2 skills:\n- skill=a | old a\n- skill=b | old b\n- skill=c | unchanged c"
+                    }
+                ]
+            }),
+            headers: BTreeMap::new(),
+            source_ref: None,
+            source_kind: None,
+        };
+        let mut patch = CandidatePatch::default();
+        patch.body_set.insert(
+            "tools.0.description".into(),
+            json!("Line 1 overview.\nLine 2 skills:\n- skill=a | old a\n- skill=b | expanded b\n- skill=c | unchanged c"),
+        );
+        let cand = Candidate {
+            id: "cand_3".into(),
+            experiment_id: "exp_1".into(),
+            label: "v3".into(),
+            parent_id: None,
+            patch,
+            rationale: String::new(),
+            created_at: "2026-12-08T00:00:00Z".into(),
+        };
+
+        let view = build_candidate_diff_view(&baseline, &cand, &HashMap::new());
+        assert_eq!(view.hunks.len(), 1);
+        assert_eq!(view.added_lines, 1);
+        assert_eq!(view.removed_lines, 1);
+        assert_eq!(
+            view.hunks[0].section_label.as_deref(),
+            Some("工具 · make_plan.description · L4")
+        );
+        assert_eq!(view.hunks[0].before, "- skill=b | old b");
+        assert_eq!(view.hunks[0].after, "- skill=b | expanded b");
+        assert_eq!(view.hunks[0].before_start, 0);
+        assert_eq!(view.hunks[0].after_start, 0);
     }
 }

@@ -519,3 +519,40 @@ def test_browser_diff_translation_runs_and_inline_comment() -> None:
         assert "resp_demo_001" in page.locator('[data-testid="run-raw-panel"]').inner_text()
 
         browser.close()
+
+
+def test_browser_url_syncs_experiment_and_tab() -> None:
+    with running_assay_gui() as (base_url, exp1, exp2, _cand1), sync_playwright() as p:
+        browser = p.chromium.launch()
+        page = browser.new_page(viewport={"width": 1280, "height": 840})
+        page.goto(f"{base_url}/", wait_until="domcontentloaded")
+        page.wait_for_selector(f'[data-testid="side-exp-{exp2}"]')
+
+        # Initial load auto-populates ?experiment=<latest> via replaceState (exp2 is newest)
+        assert f"experiment={exp2}" in page.url
+        assert "tab=" not in page.url
+
+        # Switching to Runs tab updates URL with &tab=runs
+        page.click('[data-testid="tab-runs"]')
+        page.wait_for_selector('[data-testid="tab-runs"][aria-selected="true"]')
+        assert f"experiment={exp2}" in page.url
+        assert "tab=runs" in page.url
+
+        # Switching experiment in sidebar updates ?experiment=<exp1>
+        page.click(f'[data-testid="side-exp-{exp1}"]')
+        page.wait_for_selector('[data-testid="runs-view"]')
+        assert f"experiment={exp1}" in page.url
+        assert "tab=runs" in page.url
+
+        # Browser Back restores previous experiment and tab
+        page.go_back()
+        page.wait_for_timeout(120)
+        assert f"experiment={exp2}" in page.url
+        assert "tab=runs" in page.url
+
+        page.go_back()
+        page.wait_for_timeout(120)
+        assert f"experiment={exp2}" in page.url
+        assert "tab=" not in page.url
+
+        browser.close()
