@@ -271,7 +271,7 @@ export function DiffView({
           <span className="as-cand-title">{activeDiff.label}</span>
           {activeDiff.base_label && (
             <span
-              className="as-badge"
+              className="as-badge is-base"
               data-testid="diff-base-badge"
               title={`相对于候选「${activeDiff.base_label}」的增量改动`}
             >

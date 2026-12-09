@@ -227,7 +227,8 @@ pub fn resolve_candidate_base_request(
     loop {
         let parent = candidates
             .iter()
-            .find(|c| c.id == cur_ref || c.label == cur_ref)
+            .find(|c| c.id == cur_ref)
+            .or_else(|| candidates.iter().find(|c| c.label == cur_ref))
             .ok_or_else(|| {
                 AssayError::NotFound(format!("parent candidate '{cur_ref}' not found"))
             })?;
@@ -960,5 +961,51 @@ mod tests {
         assert_eq!(body["tools"][1]["strict"], false);
         delete_dot_path(&mut body, "tools.1");
         assert_eq!(body["tools"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn resolve_candidate_base_request_detects_cycles_and_missing_parent() {
+        let baseline = CanonicalRequest {
+            api_kind: ApiKind::Responses,
+            model: "gpt-test".into(),
+            body: json!({"instructions": "base"}),
+            headers: std::collections::BTreeMap::new(),
+            source_ref: None,
+            source_kind: None,
+        };
+        let a = Candidate {
+            id: "cand_a".into(),
+            experiment_id: "exp_1".into(),
+            label: "a".into(),
+            parent_id: Some("cand_b".into()),
+            patch: CandidatePatch::default(),
+            rationale: String::new(),
+            created_at: String::new(),
+        };
+        let b = Candidate {
+            id: "cand_b".into(),
+            experiment_id: "exp_1".into(),
+            label: "b".into(),
+            parent_id: Some("cand_a".into()),
+            patch: CandidatePatch::default(),
+            rationale: String::new(),
+            created_at: String::new(),
+        };
+        let err = resolve_candidate_base_request(&baseline, &[a.clone(), b], &a).unwrap_err();
+        assert!(matches!(err, AssayError::Validation(_)));
+
+        let orphan = Candidate {
+            id: "cand_c".into(),
+            experiment_id: "exp_1".into(),
+            label: "c".into(),
+            parent_id: Some("cand_missing".into()),
+            patch: CandidatePatch::default(),
+            rationale: String::new(),
+            created_at: String::new(),
+        };
+        let err2 =
+            resolve_candidate_base_request(&baseline, std::slice::from_ref(&orphan), &orphan)
+                .unwrap_err();
+        assert!(matches!(err2, AssayError::NotFound(_)));
     }
 }
