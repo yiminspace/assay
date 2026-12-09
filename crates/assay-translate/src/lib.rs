@@ -355,31 +355,28 @@ async fn translate_rows_in(
     for batch in chunk_rows(rows) {
         let raw = call_translate_llm(cfg, &token, &batch).await?;
         let mut parsed = parse_and_validate_rows(&raw, &batch)?;
-        // If before != after but translated identically, retry those sides separately
+        // If before != after but translated identically, retry each side in its own independent request
         for (orig, out) in batch.iter().zip(parsed.iter_mut()) {
             if orig.before.trim() != orig.after.trim()
                 && !out.before.is_empty()
                 && out.before == out.after
             {
-                let sep = vec![
-                    RowInput {
-                        id: format!("{}_before", orig.id),
-                        before: orig.before.clone(),
-                        after: String::new(),
-                    },
-                    RowInput {
-                        id: format!("{}_after", orig.id),
-                        before: String::new(),
-                        after: orig.after.clone(),
-                    },
-                ];
-                if let Ok(raw_sep) = call_translate_llm(cfg, &token, &sep).await
-                    && let Ok(sep_rows) = parse_and_validate_rows(&raw_sep, &sep)
-                    && sep_rows.len() == 2
-                {
-                    out.before = sep_rows[0].before.clone();
-                    out.after = sep_rows[1].after.clone();
-                }
+                let before_req = [RowInput {
+                    id: format!("{}_before", orig.id),
+                    before: orig.before.clone(),
+                    after: String::new(),
+                }];
+                let after_req = [RowInput {
+                    id: format!("{}_after", orig.id),
+                    before: String::new(),
+                    after: orig.after.clone(),
+                }];
+                let raw_before = call_translate_llm(cfg, &token, &before_req).await?;
+                let before_rows = parse_and_validate_rows(&raw_before, &before_req)?;
+                let raw_after = call_translate_llm(cfg, &token, &after_req).await?;
+                let after_rows = parse_and_validate_rows(&raw_after, &after_req)?;
+                out.before = before_rows[0].before.clone();
+                out.after = after_rows[0].after.clone();
             }
         }
         results.extend(parsed);
@@ -619,5 +616,162 @@ mod tests {
         let out = translate_rows(&cfg, &rows).await.unwrap();
         assert_eq!(out[0].before, "打开设置。");
         assert_eq!(out[0].after, "打开设置前先检查前提条件。");
+    }
+
+    #[tokio::test]
+    async fn retries_identical_pair_translations_with_separate_requests() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_clone = calls.clone();
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move |Json(body): Json<Value>| {
+                let calls = calls_clone.clone();
+                async move {
+                    let n = calls.fetch_add(1, Ordering::SeqCst);
+                    let user_content = body["messages"][1]["content"].as_str().unwrap();
+                    let req: Value = serde_json::from_str(user_content).unwrap();
+                    let rows = req["rows"].as_array().unwrap();
+                    assert_eq!(rows.len(), 1);
+                    let id = rows[0]["id"].as_str().unwrap();
+                    let reply = match n {
+                        // First paired call erroneously returns identical before & after
+                        0 => json!({
+                            "rows": [{
+                                "id": id,
+                                "before": "相同的错误译文",
+                                "after": "相同的错误译文"
+                            }]
+                        }),
+                        // Second call translates before independently
+                        1 => {
+                            assert!(id.ends_with("_before"));
+                            assert_eq!(rows[0]["after"].as_str().unwrap(), "");
+                            json!({
+                                "rows": [{
+                                    "id": id,
+                                    "before": "打开设置。",
+                                    "after": ""
+                                }]
+                            })
+                        }
+                        // Third call translates after independently
+                        _ => {
+                            assert!(id.ends_with("_after"));
+                            assert_eq!(rows[0]["before"].as_str().unwrap(), "");
+                            json!({
+                                "rows": [{
+                                    "id": id,
+                                    "before": "",
+                                    "after": "先检查条件再打开设置。"
+                                }]
+                            })
+                        }
+                    };
+                    Json(json!({
+                        "choices": [{
+                            "message": {
+                                "content": serde_json::to_string(&reply).unwrap()
+                            }
+                        }]
+                    }))
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let cfg = TranslateConfig {
+            base_url: format!("http://{addr}/v1"),
+            model: "test-model".into(),
+            api: "chat".into(),
+            thinking: "disabled".into(),
+            auth: "none".into(),
+            api_key_env: None,
+            credential_command: None,
+            timeout_seconds: 10,
+        };
+        let rows = vec![RowInput {
+            id: "h1".into(),
+            before: "Open Settings.".into(),
+            after: "Check prerequisite before opening Settings.".into(),
+        }];
+        let out = translate_rows(&cfg, &rows).await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert_eq!(out[0].before, "打开设置。");
+        assert_eq!(out[0].after, "先检查条件再打开设置。");
+    }
+
+    #[tokio::test]
+    async fn propagates_error_when_separate_retry_fails() {
+        use axum::http::StatusCode;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_clone = calls.clone();
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move |Json(body): Json<Value>| {
+                let calls = calls_clone.clone();
+                async move {
+                    let n = calls.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        let user_content = body["messages"][1]["content"].as_str().unwrap();
+                        let req: Value = serde_json::from_str(user_content).unwrap();
+                        let id = req["rows"][0]["id"].as_str().unwrap();
+                        let reply = json!({
+                            "rows": [{
+                                "id": id,
+                                "before": "相同译文",
+                                "after": "相同译文"
+                            }]
+                        });
+                        (
+                            StatusCode::OK,
+                            Json(json!({
+                                "choices": [{
+                                    "message": {
+                                        "content": serde_json::to_string(&reply).unwrap()
+                                    }
+                                }]
+                            })),
+                        )
+                    } else {
+                        (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(json!({ "error": "upstream unavailable" })),
+                        )
+                    }
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let cfg = TranslateConfig {
+            base_url: format!("http://{addr}/v1"),
+            model: "test-model".into(),
+            api: "chat".into(),
+            thinking: "disabled".into(),
+            auth: "none".into(),
+            api_key_env: None,
+            credential_command: None,
+            timeout_seconds: 10,
+        };
+        let rows = vec![RowInput {
+            id: "h1".into(),
+            before: "Open Settings.".into(),
+            after: "Check prerequisite before opening Settings.".into(),
+        }];
+        assert!(translate_rows(&cfg, &rows).await.is_err());
     }
 }

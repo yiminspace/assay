@@ -12,3 +12,8 @@ All notable changes to Assay will be documented in this file.
 - React 19 + `@yiminlab/voyage` frontend built as both standalone SPA (`web/dist/`) and zero-iframe self-contained MCP App (`web/dist-mcp/index.html`).
 - Narrow-viewport review mode with prompt & tool-schema CJK character-level unified diff (default-expanded original, per-hunk notes/links), left-gutter `+` inline review comments via MCP App `updateModelContext`, and a unified Runs view (wide left rail / narrow compact scrollable Matrix-above-Batches dock with copyable log links and multi-turn continuation drill-down).
 - Full verification gates: ESLint, design-token/storage/MCP-bundle invariants, Vitest, Rust fmt/clippy/test, open-source anti-leak invariants, and Playwright visual + MCP bridge regression tests.
+
+### Fixed
+- Line-diff multi-line tool schema fields (such as long tool `description` values) into focused hunks instead of dumping the entire field into one oversized hunk.
+- Retry identical `before`/`after` hunk translations with two independent LLM requests and propagate retry errors instead of caching identical broken translations as `ready`.
+- Synchronize standalone browser URL query parameters (`?experiment=<id>&tab=runs`) with active experiment/tab selection and support `popstate` browser navigation.
