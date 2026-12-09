@@ -1,9 +1,11 @@
+use std::collections::HashSet;
+
 use serde_json::{Map, Value, json};
 
 use crate::error::{AssayError, Result};
 use crate::models::{
-    ApiKind, CandidatePatch, CanonicalRequest, ResponseSummary, RunMessageItem, ToolCallSummary,
-    UsageSummary,
+    ApiKind, Candidate, CandidatePatch, CanonicalRequest, ResponseSummary, RunMessageItem,
+    ToolCallSummary, UsageSummary,
 };
 
 const RESPONSES_PARAM_KEYS: &[&str] = &[
@@ -198,6 +200,65 @@ pub fn apply_candidate_patch(
     }
 
     Ok(next)
+}
+
+/// Resolve the effective base request for a candidate by applying any ancestor
+/// candidate patches (`parent_id` chain) in root-to-parent order on top of
+/// `baseline`. Returns `(parent_request, direct_parent_label)`.
+pub fn resolve_candidate_base_request(
+    baseline: &CanonicalRequest,
+    candidates: &[Candidate],
+    candidate: &Candidate,
+) -> Result<(CanonicalRequest, Option<String>)> {
+    let Some(mut cur_ref) = candidate
+        .parent_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok((baseline.clone(), None));
+    };
+
+    let mut visited = HashSet::new();
+    visited.insert(candidate.id.clone());
+    let mut chain: Vec<&Candidate> = Vec::new();
+    let mut direct_parent_label: Option<String> = None;
+
+    loop {
+        let parent = candidates
+            .iter()
+            .find(|c| c.id == cur_ref)
+            .or_else(|| candidates.iter().find(|c| c.label == cur_ref))
+            .ok_or_else(|| {
+                AssayError::NotFound(format!("parent candidate '{cur_ref}' not found"))
+            })?;
+        if !visited.insert(parent.id.clone()) {
+            return Err(AssayError::Validation(format!(
+                "cycle detected in candidate parent chain at '{}'",
+                parent.id
+            )));
+        }
+        if direct_parent_label.is_none() {
+            direct_parent_label = Some(parent.label.clone());
+        }
+        chain.push(parent);
+        match parent
+            .parent_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(next_ref) => cur_ref = next_ref,
+            None => break,
+        }
+    }
+
+    chain.reverse();
+    let mut req = baseline.clone();
+    for anc in chain {
+        req = apply_candidate_patch(&req, &anc.patch)?;
+    }
+    Ok((req, direct_parent_label))
 }
 
 pub fn extract_prompt_text(req: &CanonicalRequest) -> String {
@@ -900,5 +961,51 @@ mod tests {
         assert_eq!(body["tools"][1]["strict"], false);
         delete_dot_path(&mut body, "tools.1");
         assert_eq!(body["tools"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn resolve_candidate_base_request_detects_cycles_and_missing_parent() {
+        let baseline = CanonicalRequest {
+            api_kind: ApiKind::Responses,
+            model: "gpt-test".into(),
+            body: json!({"instructions": "base"}),
+            headers: std::collections::BTreeMap::new(),
+            source_ref: None,
+            source_kind: None,
+        };
+        let a = Candidate {
+            id: "cand_a".into(),
+            experiment_id: "exp_1".into(),
+            label: "a".into(),
+            parent_id: Some("cand_b".into()),
+            patch: CandidatePatch::default(),
+            rationale: String::new(),
+            created_at: String::new(),
+        };
+        let b = Candidate {
+            id: "cand_b".into(),
+            experiment_id: "exp_1".into(),
+            label: "b".into(),
+            parent_id: Some("cand_a".into()),
+            patch: CandidatePatch::default(),
+            rationale: String::new(),
+            created_at: String::new(),
+        };
+        let err = resolve_candidate_base_request(&baseline, &[a.clone(), b], &a).unwrap_err();
+        assert!(matches!(err, AssayError::Validation(_)));
+
+        let orphan = Candidate {
+            id: "cand_c".into(),
+            experiment_id: "exp_1".into(),
+            label: "c".into(),
+            parent_id: Some("cand_missing".into()),
+            patch: CandidatePatch::default(),
+            rationale: String::new(),
+            created_at: String::new(),
+        };
+        let err2 =
+            resolve_candidate_base_request(&baseline, std::slice::from_ref(&orphan), &orphan)
+                .unwrap_err();
+        assert!(matches!(err2, AssayError::NotFound(_)));
     }
 }

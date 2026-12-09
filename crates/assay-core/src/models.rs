@@ -277,6 +277,10 @@ pub struct DiffHunk {
 pub struct CandidateDiffView {
     pub candidate_id: String,
     pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_label: Option<String>,
     pub rationale: String,
     pub added_lines: usize,
     pub removed_lines: usize,

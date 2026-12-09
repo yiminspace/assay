@@ -14,6 +14,7 @@ All notable changes to Assay will be documented in this file.
 - Full verification gates: ESLint, design-token/storage/MCP-bundle invariants, Vitest, Rust fmt/clippy/test, open-source anti-leak invariants, and Playwright visual + MCP bridge regression tests.
 
 ### Fixed
+- Support `parent_id` candidate chains for both incremental diffing (`build_candidate_diff_view_against`) and replay patch inheritance (`resolve_candidate_base_request`), showing a `基于 <parent>` badge in the diff header so harness setup candidates can be separated from pure code diffs.
 - Line-diff multi-line tool schema fields (such as long tool `description` values) into focused hunks instead of dumping the entire field into one oversized hunk.
 - Retry identical `before`/`after` hunk translations with two independent LLM requests and propagate retry errors instead of caching identical broken translations as `ready`.
 - Synchronize standalone browser URL query parameters (`?experiment=<id>&tab=runs&candidate=<id>`) with active experiment/tab/candidate selection (defaulting to the latest candidate) and support `popstate` browser navigation.

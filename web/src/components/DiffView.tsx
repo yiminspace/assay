@@ -269,6 +269,15 @@ export function DiffView({
       <div className="as-meta-bar">
         <div className="as-meta-left">
           <span className="as-cand-title">{activeDiff.label}</span>
+          {activeDiff.base_label && (
+            <span
+              className="as-badge is-base"
+              data-testid="diff-base-badge"
+              title={`相对于候选「${activeDiff.base_label}」的增量改动`}
+            >
+              基于 {activeDiff.base_label}
+            </span>
+          )}
           <span className="as-delta">
             <span className="as-delta-add">+{activeDiff.added_lines}</span>
             <span className="as-delta-del">-{activeDiff.removed_lines}</span>

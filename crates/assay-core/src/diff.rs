@@ -620,16 +620,24 @@ pub fn build_candidate_diff_view(
     candidate: &Candidate,
     translations: &HashMap<String, TranslationEntry>,
 ) -> CandidateDiffView {
-    let base_prompt = extract_prompt_text(baseline);
-    let patched =
-        apply_candidate_patch(baseline, &candidate.patch).unwrap_or_else(|_| baseline.clone());
+    build_candidate_diff_view_against(baseline, candidate, translations, None)
+}
+
+pub fn build_candidate_diff_view_against(
+    base: &CanonicalRequest,
+    candidate: &Candidate,
+    translations: &HashMap<String, TranslationEntry>,
+    base_label: Option<String>,
+) -> CandidateDiffView {
+    let base_prompt = extract_prompt_text(base);
+    let patched = apply_candidate_patch(base, &candidate.patch).unwrap_or_else(|_| base.clone());
     let cand_prompt = extract_prompt_text(&patched);
     let (mut hunks, mut added_lines, mut removed_lines) =
         compute_prompt_hunks(&base_prompt, &cand_prompt, translations);
 
     // Diff changed tool schema descriptions into first-class translated hunks instead of dumping raw JSON
     let (tool_hunks, tool_added, tool_removed) =
-        compute_tool_schema_hunks(&baseline.body, &patched.body, translations, hunks.len());
+        compute_tool_schema_hunks(&base.body, &patched.body, translations, hunks.len());
     hunks.extend(tool_hunks);
     added_lines += tool_added;
     removed_lines += tool_removed;
@@ -674,6 +682,8 @@ pub fn build_candidate_diff_view(
     CandidateDiffView {
         candidate_id: candidate.id.clone(),
         label: candidate.label.clone(),
+        parent_id: candidate.parent_id.clone(),
+        base_label,
         rationale: candidate.rationale.clone(),
         added_lines,
         removed_lines,
@@ -947,5 +957,107 @@ mod tests {
         assert_eq!(added, 3);
         assert!(hunks[0].before.is_empty());
         assert_eq!(hunks[0].section_label.as_deref(), Some("Phone controls"));
+    }
+
+    #[test]
+    fn diffs_child_candidate_incrementally_against_resolved_parent_request() {
+        use crate::canonical::resolve_candidate_base_request;
+
+        let baseline = CanonicalRequest {
+            api_kind: ApiKind::Responses,
+            model: "gpt-test".into(),
+            body: json!({
+                "instructions": "Old skill prompt.",
+                "tools": [
+                    { "type": "function", "name": "old_tool", "description": "Old tool." }
+                ]
+            }),
+            headers: BTreeMap::new(),
+            source_ref: None,
+            source_kind: None,
+        };
+
+        let mut setup_patch = CandidatePatch {
+            instructions: Some("# Phone controls\nRule 1.\nRule 2.".into()),
+            ..Default::default()
+        };
+        setup_patch.body_set.insert(
+            "tools".into(),
+            json!([
+                {
+                    "type": "function",
+                    "name": "device_action",
+                    "description": "Run device action."
+                },
+                {
+                    "type": "function",
+                    "name": "continue_in_settings",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "settings_intent": {
+                                "type": "string",
+                                "enum": ["wifi", "bluetooth"]
+                            }
+                        }
+                    }
+                }
+            ]),
+        );
+        let setup = Candidate {
+            id: "cand_setup".into(),
+            experiment_id: "exp_1".into(),
+            label: "setup · current main".into(),
+            parent_id: None,
+            patch: setup_patch,
+            rationale: "Harness setup".into(),
+            created_at: "2026-12-09T00:00:00Z".into(),
+        };
+
+        let mut child_patch = CandidatePatch {
+            instructions: Some(
+                "# Phone controls\nRule 1.\nRule 2.\nRule 3: outbound bluetooth.".into(),
+            ),
+            ..Default::default()
+        };
+        child_patch.body_set.insert(
+            "tools.1.parameters.properties.settings_intent.enum".into(),
+            json!(["wifi", "bluetooth", "bluetooth_outbound_transfers"]),
+        );
+        let child = Candidate {
+            id: "cand_child".into(),
+            experiment_id: "exp_1".into(),
+            label: "v1 · add outbound bluetooth".into(),
+            parent_id: Some("cand_setup".into()),
+            patch: child_patch,
+            rationale: "Actual code diff".into(),
+            created_at: "2026-12-09T00:01:00Z".into(),
+        };
+
+        let all = vec![setup, child.clone()];
+        let (parent_req, base_label) =
+            resolve_candidate_base_request(&baseline, &all, &child).unwrap();
+        assert_eq!(base_label.as_deref(), Some("setup · current main"));
+
+        let view =
+            build_candidate_diff_view_against(&parent_req, &child, &HashMap::new(), base_label);
+        assert_eq!(view.parent_id.as_deref(), Some("cand_setup"));
+        assert_eq!(view.base_label.as_deref(), Some("setup · current main"));
+        // Only the 1 added prompt line + 1 enum hunk, NOT device_action/continue_in_settings/old_tool!
+        assert_eq!(view.hunks.len(), 2);
+        assert_eq!(view.hunks[0].after, "Rule 3: outbound bluetooth.");
+        assert!(
+            view.hunks[1]
+                .section_label
+                .as_deref()
+                .unwrap_or_default()
+                .contains("continue_in_settings")
+        );
+        assert!(!view.hunks.iter().any(|h| {
+            h.section_label
+                .as_deref()
+                .unwrap_or_default()
+                .contains("device_action")
+        }));
     }
 }

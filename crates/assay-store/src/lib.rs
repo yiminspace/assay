@@ -7,7 +7,8 @@ use assay_core::{
     AssayError, AssertionOutcome, Candidate, CandidateDiffView, CandidatePatch, CanonicalRequest,
     Experiment, ExperimentDetail, ExperimentSummary, ResponseSummary, Result, ReviewComment,
     ReviewIntent, RunDetail, RunRecord, Scenario, TranslationEntry, TranslationStatus,
-    build_candidate_diff_view, extract_run_messages, now_iso,
+    build_candidate_diff_view_against, extract_run_messages, now_iso,
+    resolve_candidate_base_request,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
@@ -820,19 +821,53 @@ impl AssayStore {
         let runs = self.list_runs(experiment_id)?;
         let reviews = self.list_reviews(experiment_id)?;
 
+        // Resolve each candidate's effective diff base (parent chain if parent_id is set, else experiment baseline)
+        let mut resolved_bases: Vec<
+            std::result::Result<(CanonicalRequest, Option<String>), String>,
+        > = Vec::with_capacity(candidates.len());
+        for cand in &candidates {
+            match resolve_candidate_base_request(&experiment.baseline, &candidates, cand) {
+                Ok(pair) => resolved_bases.push(Ok(pair)),
+                Err(AssayError::NotFound(msg)) => resolved_bases.push(Err(msg)),
+                Err(other) => return Err(other),
+            }
+        }
+
         // Collect all hunk hashes across candidates in one pass
         let empty = HashMap::new();
         let mut hashes = Vec::new();
-        for cand in &candidates {
-            let preview = build_candidate_diff_view(&experiment.baseline, cand, &empty);
-            for h in preview.hunks {
-                hashes.push(h.content_hash);
+        for (cand, base_res) in candidates.iter().zip(resolved_bases.iter()) {
+            if let Ok((base_req, base_label)) = base_res {
+                let preview =
+                    build_candidate_diff_view_against(base_req, cand, &empty, base_label.clone());
+                for h in preview.hunks {
+                    hashes.push(h.content_hash);
+                }
             }
         }
         let translations = self.get_translations_map(&hashes)?;
         let diffs: Vec<CandidateDiffView> = candidates
             .iter()
-            .map(|c| build_candidate_diff_view(&experiment.baseline, c, &translations))
+            .zip(resolved_bases)
+            .map(|(c, base_res)| match base_res {
+                Ok((base_req, base_label)) => {
+                    build_candidate_diff_view_against(&base_req, c, &translations, base_label)
+                }
+                Err(missing_msg) => CandidateDiffView {
+                    candidate_id: c.id.clone(),
+                    label: c.label.clone(),
+                    parent_id: c.parent_id.clone(),
+                    base_label: None,
+                    rationale: c.rationale.clone(),
+                    added_lines: 0,
+                    removed_lines: 0,
+                    total_lines: 0,
+                    pending_translations: 0,
+                    failed_translations: 0,
+                    hunks: Vec::new(),
+                    other_changes: vec![format!("父候选不可用（{missing_msg}）")],
+                },
+            })
             .collect();
 
         Ok(ExperimentDetail {

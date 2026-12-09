@@ -626,3 +626,47 @@ def test_browser_pure_add_no_mark_oversized_clamp_and_candidate_url() -> None:
         assert f"candidate={cand2}" in page.url
 
         browser.close()
+
+
+def test_browser_parent_candidate_shows_incremental_diff_and_base_badge() -> None:
+    def add_child_cand(data_dir: pathlib.Path, exp1: str, _exp2: str, cand1: str) -> str:
+        conn = sqlite3.connect(data_dir / "assay.db")
+        row = conn.execute("SELECT patch_json FROM candidates WHERE id = ?", (cand1,)).fetchone()
+        conn.close()
+        parent_inst = json.loads(row[0])["instructions"]
+        child_inst = f"{parent_inst}\n- Extra child-only rule."
+        inst_file = data_dir / "child.txt"
+        inst_file.write_text(child_inst, encoding="utf-8")
+        c_child = subprocess.run(
+            [
+                str(BIN),
+                "--config",
+                str(data_dir / "empty-config.toml"),
+                "--data-dir",
+                str(data_dir),
+                "candidate",
+                "create",
+                exp1,
+                "--label",
+                "v2 · child delta",
+                "--parent",
+                cand1,
+                "--instructions-file",
+                str(inst_file),
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        return json.loads(c_child.stdout)["candidate"]["id"]
+
+    with running_assay_gui(on_seed=add_child_cand) as (base_url, exp1, _exp2, _cand1, cand_child), sync_playwright() as p:
+        browser = p.chromium.launch()
+        page = browser.new_page(viewport={"width": 1280, "height": 840})
+        page.goto(f"{base_url}/?experiment={exp1}&candidate={cand_child}", wait_until="domcontentloaded")
+        page.wait_for_selector('[data-testid="diff-base-badge"]')
+        assert "基于 v1 · prerequisite guard" in page.locator('[data-testid="diff-base-badge"]').inner_text()
+        # Only 1 incremental hunk (the child-only line), NOT cand1's 4 hunks!
+        assert page.locator('[data-testid^="hunk-hunk_"]').count() == 1
+        assert "Extra child-only rule." in page.locator('[data-testid="hunk-hunk_1"]').inner_text()
+        browser.close()

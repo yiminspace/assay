@@ -528,6 +528,17 @@ body,
   color: var(--acc-text);
 }
 
+.as-badge.is-base {
+  display: inline-block;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  background: var(--surf-1);
+  border: 1px solid var(--as-border);
+  color: var(--fg2);
+}
+
 .as-badge.is-error {
   background: var(--as-del-bg);
   color: var(--red);

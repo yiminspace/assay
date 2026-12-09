@@ -51,6 +51,8 @@ export interface DiffHunk {
 export interface CandidateDiffView {
   candidate_id: string;
   label: string;
+  parent_id?: string | null;
+  base_label?: string | null;
   rationale: string;
   added_lines: number;
   removed_lines: number;
