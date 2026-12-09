@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 
 use serde_json::Value;
@@ -18,14 +19,28 @@ pub fn compute_hunk_hash(before: &str, after: &str) -> String {
     hex::encode(hasher.finalize())
 }
 
+fn ensure_trailing_newline(s: &str) -> Cow<'_, str> {
+    if s.is_empty() || s.ends_with('\n') {
+        Cow::Borrowed(s)
+    } else {
+        Cow::Owned(format!("{s}\n"))
+    }
+}
+
 fn extract_prompt_section_label(
     all_lines: &[&str],
     line_1based: usize,
     hunk_text: &str,
 ) -> Option<String> {
-    // 1. Check if the hunk itself starts with a markdown bold lead-in like `- **Manual takeover (`cu_takeover`).**`
+    // 1. Check if the hunk itself starts with a markdown heading (`# ...`) or bold lead-in (`- **...**`)
     if let Some(first) = hunk_text.lines().find(|l| !l.trim().is_empty()) {
         let trimmed = first.trim();
+        if trimmed.starts_with('#') {
+            let heading = trimmed.trim_start_matches('#').trim();
+            if !heading.is_empty() && heading.chars().count() <= 64 {
+                return Some(heading.to_string());
+            }
+        }
         if let Some(start) = trimmed.find("**") {
             let rest = &trimmed[start + 2..];
             if let Some(end) = rest.find("**") {
@@ -58,19 +73,23 @@ pub fn compute_prompt_hunks(
     after_text: &str,
     translations: &HashMap<String, TranslationEntry>,
 ) -> (Vec<DiffHunk>, usize, usize) {
-    let diff = TextDiff::from_lines(before_text, after_text);
+    let norm_before = ensure_trailing_newline(before_text);
+    let norm_after = ensure_trailing_newline(after_text);
+    let diff = TextDiff::from_lines(norm_before.as_ref(), norm_after.as_ref());
     let base_lines: Vec<&str> = before_text.lines().collect();
     let mut hunks = Vec::new();
     let mut total_added = 0usize;
     let mut total_removed = 0usize;
     let mut prev_old_end = 0usize;
 
-    for (idx, group) in diff.grouped_ops(0).into_iter().enumerate() {
+    for group in diff.grouped_ops(0) {
         let mut before_lines = Vec::new();
         let mut after_lines = Vec::new();
         let mut before_start = usize::MAX;
         let mut after_start = usize::MAX;
         let mut old_end = 0usize;
+        let mut group_added = 0usize;
+        let mut group_removed = 0usize;
 
         for op in &group {
             let old_r = op.old_range();
@@ -84,11 +103,11 @@ pub fn compute_prompt_hunks(
                 match change.tag() {
                     ChangeTag::Delete => {
                         before_lines.push(line.to_string());
-                        total_removed += 1;
+                        group_removed += 1;
                     }
                     ChangeTag::Insert => {
                         after_lines.push(line.to_string());
-                        total_added += 1;
+                        group_added += 1;
                     }
                     ChangeTag::Equal => {
                         before_lines.push(line.to_string());
@@ -98,12 +117,16 @@ pub fn compute_prompt_hunks(
             }
         }
 
-        if before_lines.is_empty() && after_lines.is_empty() {
-            continue;
-        }
-
         let before_str = before_lines.join("\n");
         let after_str = after_lines.join("\n");
+        if before_str == after_str || (before_str.trim().is_empty() && after_str.trim().is_empty())
+        {
+            continue;
+        }
+        total_added += group_added;
+        total_removed += group_removed;
+
+        let idx = hunks.len();
         let content_hash = compute_hunk_hash(&before_str, &after_str);
         let (before_segments, after_segments) = compute_inline_segments(&before_str, &after_str);
         let resolved_before_start = if before_start == usize::MAX {
@@ -338,11 +361,14 @@ fn push_tool_field_hunks(
 
     let total_before_lines = before_str.lines().count().max(1);
     let total_after_lines = after_str.lines().count().max(1);
-    let diff = TextDiff::from_lines(&before_str, &after_str);
+    let norm_before = ensure_trailing_newline(&before_str);
+    let norm_after = ensure_trailing_newline(&after_str);
+    let diff = TextDiff::from_lines(norm_before.as_ref(), norm_after.as_ref());
     let groups = diff.grouped_ops(0);
+    let initial_hunk_count = hunks.len();
     let mut prev_old_end = 0usize;
 
-    for (g_idx, group) in groups.into_iter().enumerate() {
+    for group in groups {
         let mut before_lines = Vec::new();
         let mut after_lines = Vec::new();
         let mut before_start = usize::MAX;
@@ -368,7 +394,9 @@ fn push_tool_field_hunks(
 
         let before_hunk = before_lines.join("\n");
         let after_hunk = after_lines.join("\n");
-        if before_hunk == after_hunk {
+        if before_hunk == after_hunk
+            || (before_hunk.trim().is_empty() && after_hunk.trim().is_empty())
+        {
             continue;
         }
 
@@ -377,7 +405,7 @@ fn push_tool_field_hunks(
         } else {
             before_start
         };
-        let collapsed_before_lines = if g_idx == 0 {
+        let collapsed_before_lines = if hunks.len() == initial_hunk_count {
             0
         } else {
             resolved_before_start.saturating_sub(prev_old_end + 1)
@@ -906,5 +934,18 @@ mod tests {
                 view.hunks
             );
         }
+    }
+
+    #[test]
+    fn appending_section_without_prior_trailing_newline_avoids_spurious_delete_and_uses_new_heading()
+     {
+        let before = "## Authorization recovery\n- Last rule without trailing newline.";
+        let after = "## Authorization recovery\n- Last rule without trailing newline.\n\n# Phone controls\nWrite JavaScript here.";
+        let (hunks, added, removed) = compute_prompt_hunks(before, after, &HashMap::new());
+        assert_eq!(hunks.len(), 1);
+        assert_eq!(removed, 0);
+        assert_eq!(added, 3);
+        assert!(hunks[0].before.is_empty());
+        assert_eq!(hunks[0].section_label.as_deref(), Some("Phone controls"));
     }
 }

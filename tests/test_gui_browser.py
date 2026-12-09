@@ -339,11 +339,12 @@ def seed_rich_demo_db(data_dir: pathlib.Path) -> tuple[str, str, str]:
 
 
 @contextmanager
-def running_assay_gui():
+def running_assay_gui(on_seed=None):
     assert BIN.is_file(), f"missing native binary {BIN}; run `cargo build -p assay-cli`"
     with tempfile.TemporaryDirectory(prefix="assay-gui-test-") as tmp:
         data_dir = pathlib.Path(tmp)
         exp1, exp2, cand1 = seed_rich_demo_db(data_dir)
+        extra = on_seed(data_dir, exp1, exp2, cand1) if on_seed else None
         port = _free_port()
         proc = subprocess.Popen(
             [
@@ -372,7 +373,7 @@ def running_assay_gui():
                     time.sleep(0.1)
             else:
                 raise RuntimeError("assay gui failed to become healthy")
-            yield base_url, exp1, exp2, cand1
+            yield (base_url, exp1, exp2, cand1) if on_seed is None else (base_url, exp1, exp2, cand1, extra)
         finally:
             proc.terminate()
             proc.wait(timeout=5)
@@ -558,5 +559,70 @@ def test_browser_url_syncs_experiment_and_tab() -> None:
         page.wait_for_selector('[data-testid="diff-empty"]')
         assert f"experiment={exp2}" in page.url
         assert "tab=" not in page.url
+
+        browser.close()
+
+
+def test_browser_pure_add_no_mark_oversized_clamp_and_candidate_url() -> None:
+    def add_large_cand2(data_dir: pathlib.Path, exp1: str, _exp2: str, _cand1: str) -> str:
+        fixture_json = json.loads((ROOT / "tests" / "fixtures" / "synthetic_responses.json").read_text(encoding="utf-8"))
+        base_inst = fixture_json["instructions"].rstrip("\n")
+        big_section = "\n".join(f"- Added rule line {i}: enforce device prerequisite." for i in range(1, 22))
+        inst_file = data_dir / "cand2.txt"
+        inst_file.write_text(f"{base_inst}\n\n# Phone controls\n{big_section}", encoding="utf-8")
+        c2 = subprocess.run(
+            [
+                str(BIN),
+                "--config",
+                str(data_dir / "empty-config.toml"),
+                "--data-dir",
+                str(data_dir),
+                "candidate",
+                "create",
+                exp1,
+                "--label",
+                "v2 · append phone controls",
+                "--instructions-file",
+                str(inst_file),
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        return json.loads(c2.stdout)["candidate"]["id"]
+
+    with running_assay_gui(on_seed=add_large_cand2) as (base_url, exp1, _exp2, cand1, cand2), sync_playwright() as p:
+        browser = p.chromium.launch()
+        page = browser.new_page(viewport={"width": 1280, "height": 840})
+        page.goto(f"{base_url}/?experiment={exp1}", wait_until="domcontentloaded")
+        page.wait_for_selector('[data-testid="cand-tab-1"][aria-selected="true"]')
+
+        # Multi-candidate defaults to latest candidate (v2) and writes &candidate=<cand2> into URL
+        assert f"candidate={cand2}" in page.url
+        page.wait_for_selector('[data-testid="hunk-hunk_1"]')
+        assert "Phone controls" in page.locator('[data-testid="hunk-hunk_1"]').inner_text()
+
+        # Pure addition block has NO word-level <mark> highlights
+        assert page.locator('[data-testid="diff-text-hunk_1-en-after"] mark.as-word-add').count() == 0
+
+        # Oversized hunk (>18 lines) is clamped by default and expands/collapses cleanly
+        expand_btn = page.locator('[data-testid="toggle-expand-hunk_1"]')
+        expand_btn.wait_for()
+        clamped_h = page.locator('[data-testid="hunk-hunk_1"]').bounding_box()["height"]
+        expand_btn.click()
+        expanded_h = page.locator('[data-testid="hunk-hunk_1"]').bounding_box()["height"]
+        assert expanded_h > clamped_h + 80
+        assert "收起长改动" in expand_btn.inner_text()
+        expand_btn.click()
+        reclamped_h = page.locator('[data-testid="hunk-hunk_1"]').bounding_box()["height"]
+        assert abs(reclamped_h - clamped_h) <= 4
+
+        # Switching to v1 updates URL & browser Back restores v2
+        page.click('[data-testid="cand-tab-0"]')
+        page.wait_for_selector('[data-testid="cand-tab-0"][aria-selected="true"]')
+        assert f"candidate={cand1}" in page.url
+        page.go_back()
+        page.wait_for_selector('[data-testid="cand-tab-1"][aria-selected="true"]')
+        assert f"candidate={cand2}" in page.url
 
         browser.close()

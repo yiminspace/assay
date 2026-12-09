@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import type {
   CandidateDiffView,
   DiffHunk,
@@ -83,6 +83,8 @@ function matchLinksForHunk(hunk: DiffHunk, links: ParsedLink[], totalPromptHunks
 interface DiffViewProps {
   experimentId: string;
   diffs: CandidateDiffView[];
+  selectedCandidateId: string | null;
+  onSelectCandidate: (candidateId: string) => void;
   reviews: ReviewComment[];
   queuedReviewIds: Set<string>;
   capabilities: HostCapabilities;
@@ -106,6 +108,8 @@ interface DiffViewProps {
 
 export function DiffView({
   diffs,
+  selectedCandidateId,
+  onSelectCandidate,
   reviews,
   queuedReviewIds,
   capabilities,
@@ -118,15 +122,28 @@ export function DiffView({
   onSubmitComment,
   onDeleteComment,
 }: DiffViewProps) {
-  const [selectedCandidateIdx, setSelectedCandidateIdx] = useState(0);
   // English original is EXPANDED by default; track only explicitly collapsed hunks.
   const [collapsedOriginal, setCollapsedOriginal] = useState<Record<string, boolean>>({});
+  const [expandedLargeHunks, setExpandedLargeHunks] = useState<Record<string, boolean>>({});
   const [composerAnchor, setComposerAnchor] = useState<ComposerAnchor | null>(null);
   const [draftText, setDraftText] = useState("");
   const [submitting, setSubmitting] = useState(false);
 
-  const safeIdx = diffs.length > 0 ? Math.min(selectedCandidateIdx, diffs.length - 1) : 0;
-  const activeDiff = diffs.length > 0 ? diffs[safeIdx] : null;
+  const resolvedIdx = useMemo(() => {
+    if (diffs.length === 0) return 0;
+    if (selectedCandidateId) {
+      const idx = diffs.findIndex((d) => d.candidate_id === selectedCandidateId);
+      if (idx >= 0) return idx;
+    }
+    return diffs.length - 1;
+  }, [diffs, selectedCandidateId]);
+  const activeDiff = diffs.length > 0 ? diffs[resolvedIdx] : null;
+  const activeCandidateId = activeDiff?.candidate_id ?? null;
+
+  useEffect(() => {
+    setComposerAnchor(null);
+    setDraftText("");
+  }, [activeCandidateId]);
 
   const zhSegmentsByHunk = useMemo(() => {
     const map = new Map<
@@ -231,11 +248,11 @@ export function DiffView({
               key={d.candidate_id}
               type="button"
               role="tab"
-              aria-selected={idx === safeIdx}
-              className={`as-chip ${idx === safeIdx ? "is-active" : ""}`}
+              aria-selected={idx === resolvedIdx}
+              className={`as-chip ${idx === resolvedIdx ? "is-active" : ""}`}
               data-testid={`cand-tab-${idx}`}
               onClick={() => {
-                setSelectedCandidateIdx(idx);
+                onSelectCandidate(d.candidate_id);
                 setComposerAnchor(null);
               }}
             >
@@ -333,6 +350,16 @@ export function DiffView({
             const locText = isToolHunk
               ? hunk.section_label || "工具 Schema"
               : `L${hunk.before_start} → L${hunk.after_start}`;
+            const maxLines = Math.max(hunk.before_count, hunk.after_count);
+            const maxChars = Math.max(
+              hunk.before.length,
+              hunk.after.length,
+              hunk.before_zh.length,
+              hunk.after_zh.length,
+            );
+            const isOversized = maxLines > 18 || maxChars > 1400;
+            const largeKey = `${activeDiff.candidate_id}:${hunk.hunk_id}`;
+            const isClamped = isOversized && !expandedLargeHunks[largeKey];
 
             return (
               <section
@@ -412,38 +439,11 @@ export function DiffView({
                     </div>
                   )}
 
-                  {isWide && bilingualWide && hasZh ? (
-                    <div className="as-bilingual-grid" data-testid="bilingual-grid">
-                      <div className="as-diff-col">
-                        <div className="as-col-label">中文译文</div>
-                        <UnifiedSegmentBlocks
-                          hunkId={hunk.hunk_id}
-                          lang="zh"
-                          beforeSegs={zhInline.beforeSegments}
-                          afterSegs={zhInline.afterSegments}
-                          mono={false}
-                          primaryTestIdSide={primarySide}
-                          activeAnchor={composerAnchor}
-                          onCommentBlock={(side) => openComposerFor(hunk.hunk_id, side, "zh")}
-                        />
-                      </div>
-                      <div className="as-diff-col">
-                        <div className="as-col-label">英文原文</div>
-                        <UnifiedSegmentBlocks
-                          hunkId={hunk.hunk_id}
-                          lang="en"
-                          beforeSegs={hunk.before_segments}
-                          afterSegs={hunk.after_segments}
-                          mono
-                          activeAnchor={composerAnchor}
-                          onCommentBlock={(side) => openComposerFor(hunk.hunk_id, side, "en")}
-                        />
-                      </div>
-                    </div>
-                  ) : (
-                    <div className="as-unified-body" data-testid={`unified-body-${hunk.hunk_id}`}>
-                      {hasZh ? (
-                        <>
+                  <div className={`as-hunk-body-wrap ${isClamped ? "is-clamped" : ""}`}>
+                    {isWide && bilingualWide && hasZh ? (
+                      <div className="as-bilingual-grid" data-testid="bilingual-grid">
+                        <div className="as-diff-col">
+                          <div className="as-col-label">中文译文</div>
                           <UnifiedSegmentBlocks
                             hunkId={hunk.hunk_id}
                             lang="zh"
@@ -454,39 +454,89 @@ export function DiffView({
                             activeAnchor={composerAnchor}
                             onCommentBlock={(side) => openComposerFor(hunk.hunk_id, side, "zh")}
                           />
-                          {showOrig && (
-                            <div
-                              className="as-orig-drawer"
-                              data-testid={`orig-drawer-${hunk.hunk_id}`}
-                            >
-                              <div className="as-col-label">英文原文</div>
-                              <UnifiedSegmentBlocks
-                                hunkId={hunk.hunk_id}
-                                lang="en"
-                                beforeSegs={hunk.before_segments}
-                                afterSegs={hunk.after_segments}
-                                mono
-                                activeAnchor={composerAnchor}
-                                onCommentBlock={(side) =>
-                                  openComposerFor(hunk.hunk_id, side, "en")
-                                }
-                              />
-                            </div>
-                          )}
-                        </>
-                      ) : (
-                        <UnifiedSegmentBlocks
-                          hunkId={hunk.hunk_id}
-                          lang="en"
-                          beforeSegs={hunk.before_segments}
-                          afterSegs={hunk.after_segments}
-                          mono
-                          primaryTestIdSide={primarySide}
-                          activeAnchor={composerAnchor}
-                          onCommentBlock={(side) => openComposerFor(hunk.hunk_id, side, "en")}
-                        />
-                      )}
-                    </div>
+                        </div>
+                        <div className="as-diff-col">
+                          <div className="as-col-label">英文原文</div>
+                          <UnifiedSegmentBlocks
+                            hunkId={hunk.hunk_id}
+                            lang="en"
+                            beforeSegs={hunk.before_segments}
+                            afterSegs={hunk.after_segments}
+                            mono
+                            activeAnchor={composerAnchor}
+                            onCommentBlock={(side) => openComposerFor(hunk.hunk_id, side, "en")}
+                          />
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="as-unified-body" data-testid={`unified-body-${hunk.hunk_id}`}>
+                        {hasZh ? (
+                          <>
+                            <UnifiedSegmentBlocks
+                              hunkId={hunk.hunk_id}
+                              lang="zh"
+                              beforeSegs={zhInline.beforeSegments}
+                              afterSegs={zhInline.afterSegments}
+                              mono={false}
+                              primaryTestIdSide={primarySide}
+                              activeAnchor={composerAnchor}
+                              onCommentBlock={(side) => openComposerFor(hunk.hunk_id, side, "zh")}
+                            />
+                            {showOrig && (
+                              <div
+                                className="as-orig-drawer"
+                                data-testid={`orig-drawer-${hunk.hunk_id}`}
+                              >
+                                <div className="as-col-label">英文原文</div>
+                                <UnifiedSegmentBlocks
+                                  hunkId={hunk.hunk_id}
+                                  lang="en"
+                                  beforeSegs={hunk.before_segments}
+                                  afterSegs={hunk.after_segments}
+                                  mono
+                                  activeAnchor={composerAnchor}
+                                  onCommentBlock={(side) =>
+                                    openComposerFor(hunk.hunk_id, side, "en")
+                                  }
+                                />
+                              </div>
+                            )}
+                          </>
+                        ) : (
+                          <UnifiedSegmentBlocks
+                            hunkId={hunk.hunk_id}
+                            lang="en"
+                            beforeSegs={hunk.before_segments}
+                            afterSegs={hunk.after_segments}
+                            mono
+                            primaryTestIdSide={primarySide}
+                            activeAnchor={composerAnchor}
+                            onCommentBlock={(side) => openComposerFor(hunk.hunk_id, side, "en")}
+                          />
+                        )}
+                      </div>
+                    )}
+                    {isClamped && <div className="as-hunk-fade" aria-hidden="true" />}
+                  </div>
+
+                  {isOversized && (
+                    <button
+                      type="button"
+                      className="as-hunk-expand-btn"
+                      data-testid={`toggle-expand-${hunk.hunk_id}`}
+                      onClick={() =>
+                        setExpandedLargeHunks((prev) => ({
+                          ...prev,
+                          [largeKey]: !prev[largeKey],
+                        }))
+                      }
+                    >
+                      {isClamped
+                        ? maxLines > 18
+                          ? `展开全部（共 ${maxLines} 行）`
+                          : "展开长改动"
+                        : "收起长改动"}
+                    </button>
                   )}
 
                   {isComposing && composerAnchor && (
@@ -621,6 +671,7 @@ function UnifiedSegmentBlocks({
   activeAnchor: ComposerAnchor | null;
   onCommentBlock: (side: "before" | "after") => void;
 }) {
+  const isPairedReplace = beforeSegs.length > 0 && afterSegs.length > 0;
   const renderBlock = (side: "before" | "after", segs: InlineSegment[]) => {
     if (segs.length === 0) return null;
     const isSelected =
@@ -656,7 +707,7 @@ function UnifiedSegmentBlocks({
           data-testid={`diff-text-${hunkId}-${lang}-${side}`}
         >
           {segs.map((seg, i) =>
-            seg.kind === matchKind ? (
+            isPairedReplace && seg.kind === matchKind ? (
               <mark key={i} className={wordClass}>
                 {mono ? seg.text : renderInlineCode(seg.text)}
               </mark>
