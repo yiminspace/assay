@@ -16,4 +16,6 @@ All notable changes to Assay will be documented in this file.
 ### Fixed
 - Line-diff multi-line tool schema fields (such as long tool `description` values) into focused hunks instead of dumping the entire field into one oversized hunk.
 - Retry identical `before`/`after` hunk translations with two independent LLM requests and propagate retry errors instead of caching identical broken translations as `ready`.
-- Synchronize standalone browser URL query parameters (`?experiment=<id>&tab=runs`) with active experiment/tab selection and support `popstate` browser navigation.
+- Synchronize standalone browser URL query parameters (`?experiment=<id>&tab=runs&candidate=<id>`) with active experiment/tab/candidate selection (defaulting to the latest candidate) and support `popstate` browser navigation.
+- Normalize trailing newlines in prompt and tool line-diffs to prevent spurious last-line delete/insert pairs on appended sections, and prefer new `# Heading` titles inside added hunks.
+- Suppress word-level `<mark>` highlights on pure addition/deletion diff blocks and clamp oversized hunks (>14 lines or >1400 chars) with an inline expand/collapse toggle.

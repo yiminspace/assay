@@ -742,6 +742,44 @@ body,
   flex-direction: column;
 }
 
+.as-hunk-body-wrap {
+  position: relative;
+}
+
+.as-hunk-body-wrap.is-clamped {
+  max-height: 320px;
+  overflow: hidden;
+}
+
+.as-hunk-fade {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 52px;
+  pointer-events: none;
+  background: linear-gradient(to bottom, transparent, var(--surf-1));
+}
+
+.as-hunk-expand-btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  padding: 6px 10px;
+  border: 0;
+  border-top: 1px solid var(--as-border);
+  background: var(--surf-2);
+  color: var(--acc-text);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.as-hunk-expand-btn:hover {
+  background: var(--sel-bg);
+}
+
 .as-bilingual-grid {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);

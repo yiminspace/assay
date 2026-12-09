@@ -17,6 +17,12 @@ export default function App() {
   const [conversationId, setConversationId] = useState<string | null>(null);
   const [experiments, setExperiments] = useState<ExperimentSummary[]>([]);
   const [activeExpId, setActiveExpId] = useState<string | null>(null);
+  const [activeCandId, setActiveCandId] = useState<string | null>(() => {
+    if (typeof window === "undefined" || !window.location.protocol.startsWith("http")) {
+      return null;
+    }
+    return new URLSearchParams(window.location.search).get("candidate");
+  });
   const [detail, setDetail] = useState<ExperimentDetail | null>(null);
   const [translationConfigured, setTranslationConfigured] = useState(true);
   const [tab, setTab] = useState<"diff" | "runs">("diff");
@@ -36,14 +42,35 @@ export default function App() {
   );
   const activeExpRef = useRef<string | null>(null);
   activeExpRef.current = activeExpId;
+  const activeCandRef = useRef<string | null>(activeCandId);
+  activeCandRef.current = activeCandId;
+  const detailRef = useRef<ExperimentDetail | null>(null);
+  detailRef.current = detail;
   const tabRef = useRef<"diff" | "runs">("diff");
   tabRef.current = tab;
   const switcherRef = useRef<HTMLDivElement | null>(null);
 
   const isWide = viewportWidth >= 900;
 
+  const resolveCandidateId = (
+    nextDetail: ExperimentDetail | null,
+    preferred: string | null,
+  ): string | null => {
+    const diffs = nextDetail?.diffs ?? [];
+    if (diffs.length === 0) return null;
+    if (preferred && diffs.some((d) => d.candidate_id === preferred)) {
+      return preferred;
+    }
+    return diffs[diffs.length - 1].candidate_id;
+  };
+
   const syncBrowserUrl = useCallback(
-    (nextExpId: string | null, nextTab: "diff" | "runs", historyMode: "replace" | "push") => {
+    (
+      nextExpId: string | null,
+      nextTab: "diff" | "runs",
+      nextCandId: string | null,
+      historyMode: "replace" | "push",
+    ) => {
       if (
         capabilities.isMcpApp ||
         typeof window === "undefined" ||
@@ -62,6 +89,11 @@ export default function App() {
           url.searchParams.set("tab", "runs");
         } else {
           url.searchParams.delete("tab");
+        }
+        if (nextCandId) {
+          url.searchParams.set("candidate", nextCandId);
+        } else {
+          url.searchParams.delete("candidate");
         }
         const nextRelative = `${url.pathname}${url.search}${url.hash}`;
         const curRelative = `${window.location.pathname}${window.location.search}${window.location.hash}`;
@@ -105,11 +137,17 @@ export default function App() {
         payload.detail?.experiment.id ??
         payload.experiments?.[0]?.id ??
         null;
+      const nextDetail = payload.detail ?? null;
+      const resolvedCand = resolveCandidateId(nextDetail, activeCandRef.current);
+      const urlCand = (nextDetail?.diffs.length ?? 0) > 1 ? resolvedCand : null;
       tabRef.current = nextTab;
       activeExpRef.current = nextId;
+      activeCandRef.current = resolvedCand;
+      detailRef.current = nextDetail;
       setActiveExpId(nextId);
-      setDetail(payload.detail ?? null);
-      syncBrowserUrl(nextId, nextTab, "replace");
+      setActiveCandId(resolvedCand);
+      setDetail(nextDetail);
+      syncBrowserUrl(nextId, nextTab, urlCand, "replace");
     },
     [syncBrowserUrl],
   );
@@ -175,15 +213,22 @@ export default function App() {
       const params = new URLSearchParams(window.location.search);
       const urlExpId = params.get("experiment");
       const urlTab: "diff" | "runs" = params.get("tab") === "runs" ? "runs" : "diff";
+      const urlCandId = params.get("candidate");
       tabRef.current = urlTab;
       setTab(urlTab);
       if (urlExpId && urlExpId !== activeExpRef.current) {
         activeExpRef.current = urlExpId;
+        activeCandRef.current = urlCandId;
         setActiveExpId(urlExpId);
+        setActiveCandId(urlCandId);
         void transport
           .getExperiment(urlExpId)
           .then((next) => {
             if (activeExpRef.current === urlExpId) {
+              const resolvedCand = resolveCandidateId(next, urlCandId);
+              activeCandRef.current = resolvedCand;
+              detailRef.current = next;
+              setActiveCandId(resolvedCand);
               setDetail(next);
             }
           })
@@ -192,6 +237,10 @@ export default function App() {
               showToast("加载实验失败");
             }
           });
+      } else {
+        const resolvedCand = resolveCandidateId(detailRef.current, urlCandId);
+        activeCandRef.current = resolvedCand;
+        setActiveCandId(resolvedCand);
       }
     };
     window.addEventListener("popstate", onPopState);
@@ -200,13 +249,21 @@ export default function App() {
 
   const handleSelectExperiment = async (expId: string) => {
     activeExpRef.current = expId;
+    activeCandRef.current = null;
     setActiveExpId(expId);
+    setActiveCandId(null);
     setSwitcherOpen(false);
-    syncBrowserUrl(expId, tabRef.current, "push");
+    syncBrowserUrl(expId, tabRef.current, null, "push");
     try {
       const next = await transport.getExperiment(expId);
       if (activeExpRef.current === expId) {
+        const resolvedCand = resolveCandidateId(next, null);
+        const urlCand = next.diffs.length > 1 ? resolvedCand : null;
+        activeCandRef.current = resolvedCand;
+        detailRef.current = next;
+        setActiveCandId(resolvedCand);
         setDetail(next);
+        syncBrowserUrl(expId, tabRef.current, urlCand, "replace");
       }
     } catch {
       if (activeExpRef.current === expId) {
@@ -215,10 +272,18 @@ export default function App() {
     }
   };
 
+  const handleSelectCandidate = (candidateId: string) => {
+    activeCandRef.current = candidateId;
+    setActiveCandId(candidateId);
+    const urlCand = (detailRef.current?.diffs.length ?? 0) > 1 ? candidateId : null;
+    syncBrowserUrl(activeExpRef.current, tabRef.current, urlCand, "push");
+  };
+
   const handleSelectTab = (nextTab: "diff" | "runs") => {
     tabRef.current = nextTab;
     setTab(nextTab);
-    syncBrowserUrl(activeExpRef.current, nextTab, "push");
+    const urlCand = (detailRef.current?.diffs.length ?? 0) > 1 ? activeCandRef.current : null;
+    syncBrowserUrl(activeExpRef.current, nextTab, urlCand, "push");
   };
 
   const handleUnpin = async (expId: string) => {
@@ -229,12 +294,22 @@ export default function App() {
       if (activeExpId === expId) {
         const nextId = remaining[0]?.id ?? null;
         activeExpRef.current = nextId;
+        activeCandRef.current = null;
         setActiveExpId(nextId);
-        syncBrowserUrl(nextId, tabRef.current, "replace");
+        setActiveCandId(null);
         if (nextId) {
-          setDetail(await transport.getExperiment(nextId));
+          const nextDetail = await transport.getExperiment(nextId);
+          const resolvedCand = resolveCandidateId(nextDetail, null);
+          const urlCand = nextDetail.diffs.length > 1 ? resolvedCand : null;
+          activeCandRef.current = resolvedCand;
+          detailRef.current = nextDetail;
+          setActiveCandId(resolvedCand);
+          setDetail(nextDetail);
+          syncBrowserUrl(nextId, tabRef.current, urlCand, "replace");
         } else {
+          detailRef.current = null;
           setDetail(null);
+          syncBrowserUrl(null, tabRef.current, null, "replace");
         }
       }
     } catch {
@@ -555,6 +630,8 @@ export default function App() {
               key={detail.experiment.id}
               experimentId={detail.experiment.id}
               diffs={detail.diffs}
+              selectedCandidateId={activeCandId}
+              onSelectCandidate={handleSelectCandidate}
               reviews={detail.reviews}
               queuedReviewIds={queuedReviewIds}
               capabilities={capabilities}
