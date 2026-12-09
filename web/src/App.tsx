@@ -105,6 +105,8 @@ export default function App() {
         payload.detail?.experiment.id ??
         payload.experiments?.[0]?.id ??
         null;
+      tabRef.current = nextTab;
+      activeExpRef.current = nextId;
       setActiveExpId(nextId);
       setDetail(payload.detail ?? null);
       syncBrowserUrl(nextId, nextTab, "replace");
@@ -173,17 +175,31 @@ export default function App() {
       const params = new URLSearchParams(window.location.search);
       const urlExpId = params.get("experiment");
       const urlTab: "diff" | "runs" = params.get("tab") === "runs" ? "runs" : "diff";
+      tabRef.current = urlTab;
       setTab(urlTab);
       if (urlExpId && urlExpId !== activeExpRef.current) {
+        activeExpRef.current = urlExpId;
         setActiveExpId(urlExpId);
-        void refreshActiveExperiment(urlExpId);
+        void transport
+          .getExperiment(urlExpId)
+          .then((next) => {
+            if (activeExpRef.current === urlExpId) {
+              setDetail(next);
+            }
+          })
+          .catch(() => {
+            if (activeExpRef.current === urlExpId) {
+              showToast("加载实验失败");
+            }
+          });
       }
     };
     window.addEventListener("popstate", onPopState);
     return () => window.removeEventListener("popstate", onPopState);
-  }, [capabilities.isMcpApp, refreshActiveExperiment]);
+  }, [capabilities.isMcpApp, transport, showToast]);
 
   const handleSelectExperiment = async (expId: string) => {
+    activeExpRef.current = expId;
     setActiveExpId(expId);
     setSwitcherOpen(false);
     syncBrowserUrl(expId, tabRef.current, "push");
@@ -193,11 +209,14 @@ export default function App() {
         setDetail(next);
       }
     } catch {
-      showToast("加载实验失败");
+      if (activeExpRef.current === expId) {
+        showToast("加载实验失败");
+      }
     }
   };
 
   const handleSelectTab = (nextTab: "diff" | "runs") => {
+    tabRef.current = nextTab;
     setTab(nextTab);
     syncBrowserUrl(activeExpRef.current, nextTab, "push");
   };
@@ -209,6 +228,7 @@ export default function App() {
       setExperiments(remaining);
       if (activeExpId === expId) {
         const nextId = remaining[0]?.id ?? null;
+        activeExpRef.current = nextId;
         setActiveExpId(nextId);
         syncBrowserUrl(nextId, tabRef.current, "replace");
         if (nextId) {

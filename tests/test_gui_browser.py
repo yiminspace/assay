@@ -544,14 +544,18 @@ def test_browser_url_syncs_experiment_and_tab() -> None:
         assert f"experiment={exp1}" in page.url
         assert "tab=runs" in page.url
 
-        # Browser Back restores previous experiment and tab
+        # Browser Back restores previous experiment and tab (verify DOM, not just URL)
         page.go_back()
-        page.wait_for_timeout(120)
+        page.wait_for_selector(f'[data-testid="side-exp-{exp2}"].is-active')
+        page.wait_for_selector('[data-testid="tab-runs"][aria-selected="true"]')
+        page.wait_for_selector('[data-testid="runs-empty"]')
         assert f"experiment={exp2}" in page.url
         assert "tab=runs" in page.url
 
         page.go_back()
-        page.wait_for_timeout(120)
+        page.wait_for_selector(f'[data-testid="side-exp-{exp2}"].is-active')
+        page.wait_for_selector('[data-testid="tab-diff"][aria-selected="true"]')
+        page.wait_for_selector('[data-testid="diff-empty"]')
         assert f"experiment={exp2}" in page.url
         assert "tab=" not in page.url
 

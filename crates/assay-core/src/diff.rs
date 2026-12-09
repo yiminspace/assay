@@ -366,7 +366,9 @@ fn push_tool_field_hunks(
             }
         }
 
-        if before_lines.is_empty() && after_lines.is_empty() {
+        let before_hunk = before_lines.join("\n");
+        let after_hunk = after_lines.join("\n");
+        if before_hunk == after_hunk {
             continue;
         }
 
@@ -402,8 +404,8 @@ fn push_tool_field_hunks(
             translations,
             start_index,
             label,
-            before_lines.join("\n"),
-            after_lines.join("\n"),
+            before_hunk,
+            after_hunk,
             collapsed_before_lines,
         );
     }
@@ -862,5 +864,47 @@ mod tests {
         assert_eq!(view.hunks[0].after, "- skill=b | expanded b");
         assert_eq!(view.hunks[0].before_start, 0);
         assert_eq!(view.hunks[0].after_start, 0);
+    }
+
+    #[test]
+    fn skips_empty_or_identical_tool_hunks_on_blank_line_or_trailing_newline() {
+        let baseline = CanonicalRequest {
+            api_kind: ApiKind::Responses,
+            model: "gpt-test".into(),
+            body: json!({
+                "instructions": "Keep same prompt.",
+                "tools": [
+                    {
+                        "type": "function",
+                        "name": "make_plan",
+                        "description": "Line A\nLine B"
+                    }
+                ]
+            }),
+            headers: BTreeMap::new(),
+            source_ref: None,
+            source_kind: None,
+        };
+        for patched_desc in ["Line A\n\nLine B", "Line A\nLine B\n"] {
+            let mut patch = CandidatePatch::default();
+            patch
+                .body_set
+                .insert("tools.0.description".into(), json!(patched_desc));
+            let cand = Candidate {
+                id: "cand_blank".into(),
+                experiment_id: "exp_1".into(),
+                label: "v-blank".into(),
+                parent_id: None,
+                patch,
+                rationale: String::new(),
+                created_at: "2026-12-08T00:00:00Z".into(),
+            };
+            let view = build_candidate_diff_view(&baseline, &cand, &HashMap::new());
+            assert!(
+                view.hunks.is_empty(),
+                "expected no empty/identical hunk for {patched_desc:?}, got {:?}",
+                view.hunks
+            );
+        }
     }
 }

@@ -706,4 +706,72 @@ mod tests {
         assert_eq!(out[0].before, "打开设置。");
         assert_eq!(out[0].after, "先检查条件再打开设置。");
     }
+
+    #[tokio::test]
+    async fn propagates_error_when_separate_retry_fails() {
+        use axum::http::StatusCode;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_clone = calls.clone();
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move |Json(body): Json<Value>| {
+                let calls = calls_clone.clone();
+                async move {
+                    let n = calls.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        let user_content = body["messages"][1]["content"].as_str().unwrap();
+                        let req: Value = serde_json::from_str(user_content).unwrap();
+                        let id = req["rows"][0]["id"].as_str().unwrap();
+                        let reply = json!({
+                            "rows": [{
+                                "id": id,
+                                "before": "相同译文",
+                                "after": "相同译文"
+                            }]
+                        });
+                        (
+                            StatusCode::OK,
+                            Json(json!({
+                                "choices": [{
+                                    "message": {
+                                        "content": serde_json::to_string(&reply).unwrap()
+                                    }
+                                }]
+                            })),
+                        )
+                    } else {
+                        (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(json!({ "error": "upstream unavailable" })),
+                        )
+                    }
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let cfg = TranslateConfig {
+            base_url: format!("http://{addr}/v1"),
+            model: "test-model".into(),
+            api: "chat".into(),
+            thinking: "disabled".into(),
+            auth: "none".into(),
+            api_key_env: None,
+            credential_command: None,
+            timeout_seconds: 10,
+        };
+        let rows = vec![RowInput {
+            id: "h1".into(),
+            before: "Open Settings.".into(),
+            after: "Check prerequisite before opening Settings.".into(),
+        }];
+        assert!(translate_rows(&cfg, &rows).await.is_err());
+    }
 }
