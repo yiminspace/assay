@@ -147,15 +147,19 @@ timeout_seconds = 120
 
 ## 快速开始
 
+在 macOS 或 Linux（`arm64` / `x86_64`）上一行安装原生单二进制（无需本地 Rust 或 Node.js 工具链）：
+
+```sh
+curl -fsSL https://yiminspace.github.io/assay/install.sh | sh
+```
+
+安装器会将 `assay` 安装到 `~/.local/bin`，并支持通过 `assay update` 从 GitHub Releases 自动或手动升级。指定版本、校验和及自动发布说明见 [docs/install.md](docs/install.md)。
+
+如需从源码构建安装：
+
 ```bash
-# 1. 安装前端依赖并构建单二进制
-make install-web
-make build
-
-# 2. 运行全套验证门禁
+make install-web && make build
 make check
-
-# 3. 安装至 ~/.local/bin/assay（并安装 git post-merge 自更新钩子）
 make install
 ```
 
