@@ -206,11 +206,11 @@ class McpAppTransport implements AssayTransport {
     const syncTheme = (ctx: ReturnType<App["getHostContext"]>) => {
       if (!ctx) return;
       if (ctx.theme === "light" || ctx.theme === "dark") {
-        // Keep Voyage's data-theme="slate" intact; only update Voyage's data-mode and colorScheme.
+        // Keep Voyage's data-theme="github" intact; only update Voyage's data-mode and colorScheme.
         const rootEl = document.documentElement;
         rootEl.classList.add("vg");
         if (!rootEl.getAttribute("data-theme") || rootEl.getAttribute("data-theme") === "dark" || rootEl.getAttribute("data-theme") === "light") {
-          rootEl.setAttribute("data-theme", "slate");
+          rootEl.setAttribute("data-theme", "github");
         }
         rootEl.setAttribute("data-mode", ctx.theme);
         rootEl.style.colorScheme = ctx.theme;

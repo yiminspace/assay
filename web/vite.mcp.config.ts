@@ -34,6 +34,8 @@ function inlineSingleFile(): Plugin {
           delete bundle[fileName];
         }
       }
+      // Strip external favicon links so MCP App HTML remains 100% self-contained.
+      html = html.replace(/<link[^>]*rel=["']icon["'][^>]*>\s*/gi, "");
       htmlAsset.source = html;
     },
   };

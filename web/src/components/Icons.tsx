@@ -1,3 +1,15 @@
+export function IconAssayMark() {
+  return (
+    <svg className="as-brand-mark" width="20" height="20" viewBox="0 0 64 64" fill="none" aria-hidden="true">
+      <rect className="as-mark-bg" x="1" y="1" width="62" height="62" rx="15" strokeWidth="2" />
+      <rect className="as-mark-del" x="11" y="16" width="32" height="13.5" rx="4.5" strokeWidth="2.2" />
+      <path className="as-mark-del-stroke" d="M16.5 22.75h7.5M28.5 22.75h9.5" strokeWidth="3" strokeLinecap="round" />
+      <rect className="as-mark-add" x="11" y="34.5" width="42" height="13.5" rx="4.5" strokeWidth="2.2" />
+      <path className="as-mark-add-stroke" d="M20.25 37.5v7.5M16.5 41.25h7.5M28.5 41.25h19" strokeWidth="3" strokeLinecap="round" />
+    </svg>
+  );
+}
+
 export function IconPlus() {
   return (
     <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">

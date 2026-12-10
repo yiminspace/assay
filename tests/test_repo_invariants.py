@@ -170,6 +170,15 @@ class RepoInvariantsTest(unittest.TestCase):
         self.assertNotRegex(content, r'<script[^>]+src=["\']https?://', "External script forbidden in MCP App")
         self.assertNotRegex(content, r'<link[^>]+href=["\']https?://', "External stylesheet forbidden in MCP App")
 
+    def test_presentation_links_and_assets_resolve(self) -> None:
+        res = subprocess.run(
+            ["python3", str(ROOT / "scripts/check_presentation.py")],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr or res.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

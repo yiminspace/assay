@@ -8,7 +8,7 @@ import "./App.css";
 import App from "./App";
 
 const DEFAULTS: VoyagePrefs = {
-  theme: "slate",
+  theme: "github",
   mode: "dark",
   style: "classic",
   tone: "quiet",

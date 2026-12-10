@@ -12,6 +12,10 @@ All notable changes to Assay will be documented in this file.
 - React 19 + `@yiminlab/voyage` frontend built as both standalone SPA (`web/dist/`) and zero-iframe self-contained MCP App (`web/dist-mcp/index.html`).
 - Narrow-viewport review mode with prompt & tool-schema CJK character-level unified diff (default-expanded original, per-hunk notes/links), left-gutter `+` inline review comments via MCP App `updateModelContext`, and a unified Runs view (wide left rail / narrow compact scrollable Matrix-above-Batches dock with copyable log links and multi-turn continuation drill-down).
 - Full verification gates: ESLint, design-token/storage/MCP-bundle invariants, Vitest, Rust fmt/clippy/test, open-source anti-leak invariants, and Playwright visual + MCP bridge regression tests.
+- Voyage `github` theme across SPA, MCP App, and bilingual Landing Page (`site/index.html`, `site/zh.html`), paired with the Diff Hunk brand mark (`favicon.svg` + wide topbar icon) and GitHub Pages deployment workflow.
+- Wide desktop Runs view upgrade: scenario-by-candidate pass-rate matrix table and clickable recursive multi-turn continuation timeline (`Turn 1 → Turn 2 → Turn 3...`).
+- Rich synthetic showcase dataset & automated Playwright screenshot/social-card generator (`scripts/site_screenshots.py`, supporting `--serve`) plus offline README/site link verification (`scripts/check_presentation.py`).
+- Comprehensive bilingual `README.md` / `README.zh-CN.md` architecture, native MCP App plugin loop, multi-turn continuation, and decoupled provider contract documentation.
 
 ### Fixed
 - Support `parent_id` candidate chains for both incremental diffing (`build_candidate_diff_view_against`) and replay patch inheritance (`resolve_candidate_base_request`), showing a `基于 <parent>` badge in the diff header so harness setup candidates can be separated from pure code diffs.
