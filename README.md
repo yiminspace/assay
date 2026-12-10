@@ -147,7 +147,7 @@ When linked together:
 
 ## Quickstart
 
-Install the native single binary on macOS or Linux (`arm64` / `x86_64`) without needing Rust or Node.js:
+Install the native single binary on macOS Apple Silicon (`arm64`) without needing Rust or Node.js:
 
 ```sh
 curl -fsSL https://yiminspace.github.io/assay/install.sh | sh
