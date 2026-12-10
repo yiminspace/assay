@@ -1,4 +1,5 @@
 mod self_update;
+mod updater;
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -79,7 +80,9 @@ enum Commands {
     Gui(GuiCmd),
     /// Start native stdio MCP App server
     Mcp,
-    /// Self-update installed ~/.local/bin/assay binary
+    /// Update managed native binary from GitHub Releases
+    Update,
+    /// Self-update installed ~/.local/bin/assay binary from a local source checkout
     SelfUpdate(self_update::SelfUpdateArgs),
     /// Internal background translation worker (detached from CLI)
     #[command(hide = true)]
@@ -367,6 +370,16 @@ struct TranslateWorkerCmd {
 
 #[tokio::main]
 async fn main() {
+    let raw_args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    if let Some(result) = updater::internal_command(&raw_args) {
+        if let Err(err) = result {
+            eprintln!("assay: {err}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    updater::on_start(&raw_args);
+
     let cli = Cli::parse();
     if let Err(err) = run(cli).await {
         eprintln!("assay: {err}");
@@ -412,6 +425,7 @@ async fn run(cli: Cli) -> Result<()> {
             let server = McpServer::new(store, config);
             server.run_stdio().await
         }
+        Commands::Update => updater::update_now(),
         Commands::SelfUpdate(args) => self_update::run_self_update(&args),
         Commands::TranslateWorker(cmd) => {
             if let Some(tcfg) = &config.translate {

@@ -147,15 +147,19 @@ When linked together:
 
 ## Quickstart
 
+Install the native single binary on macOS or Linux (`arm64` / `x86_64`) without needing Rust or Node.js:
+
+```sh
+curl -fsSL https://yiminspace.github.io/assay/install.sh | sh
+```
+
+The installer places `assay` in `~/.local/bin` and enables background / explicit `assay update` upgrades from GitHub Releases. See [docs/install.md](docs/install.md) for pinned versions, checksums, and release automation.
+
+To build and install from source instead:
+
 ```bash
-# 1. Install frontend dependencies & build the native binary
-make install-web
-make build
-
-# 2. Run all verification gates
+make install-web && make build
 make check
-
-# 3. Install to ~/.local/bin/assay (with git post-merge auto-update hook)
 make install
 ```
 

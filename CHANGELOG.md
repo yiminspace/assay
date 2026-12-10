@@ -16,6 +16,7 @@ All notable changes to Assay will be documented in this file.
 - Wide desktop Runs view upgrade: scenario-by-candidate pass-rate matrix table and clickable recursive multi-turn continuation timeline (`Turn 1 → Turn 2 → Turn 3...`).
 - Rich synthetic showcase dataset & automated Playwright screenshot/social-card generator (`scripts/site_screenshots.py`, supporting `--serve`) plus offline README/site link verification (`scripts/check_presentation.py`).
 - Comprehensive bilingual `README.md` / `README.zh-CN.md` architecture, native MCP App plugin loop, multi-turn continuation, and decoupled provider contract documentation.
+- Native multi-platform release automation (`.github/workflows/release.yml` for macOS/Linux arm64 & x86_64), one-line `install.sh` published via GitHub Pages, offline archive verification scripts, and managed GitHub Releases self-updater (`assay update` with background check and next-launch activation).
 
 ### Fixed
 - Support `parent_id` candidate chains for both incremental diffing (`build_candidate_diff_view_against`) and replay patch inheritance (`resolve_candidate_base_request`), showing a `基于 <parent>` badge in the diff header so harness setup candidates can be separated from pure code diffs.

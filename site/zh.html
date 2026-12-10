@@ -366,8 +366,8 @@
 
       <div class="install-box">
         <span class="dollar">$</span>
-        <span class="cmd-scroll">git clone https://github.com/yiminspace/assay.git &amp;&amp; cd assay &amp;&amp; make install-web &amp;&amp; make install</span>
-        <button type="button" onclick="navigator.clipboard.writeText('git clone https://github.com/yiminspace/assay.git && cd assay && make install-web && make install');this.textContent='✓';setTimeout(()=>this.textContent='复制',1200)" title="复制构建安装命令">复制</button>
+        <span class="cmd-scroll">curl -fsSL https://yiminspace.github.io/<wbr>assay/<wbr>install.sh | sh</span>
+        <button type="button" onclick="navigator.clipboard.writeText('curl -fsSL https://yiminspace.github.io/assay/install.sh | sh');this.textContent='✓';setTimeout(()=>this.textContent='复制',1200)" title="复制安装命令">复制</button>
       </div>
 
       <div class="cta-row">
