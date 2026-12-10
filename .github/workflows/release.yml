@@ -92,8 +92,17 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ needs.prepare.outputs.sha || inputs.tag || github.ref_name }}
+          ref: ${{ needs.prepare.outputs.sha || github.ref_name }}
           fetch-depth: 2
+      - name: Switch to existing tag when workflow_dispatch targets a published tag
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          if git ls-remote --exit-code --refs origin "refs/tags/$RELEASE_TAG" >/dev/null 2>&1; then
+            git fetch origin "refs/tags/$RELEASE_TAG:refs/tags/$RELEASE_TAG"
+            git switch --detach "refs/tags/$RELEASE_TAG"
+          fi
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -224,13 +233,15 @@ jobs:
               echo "Stable release advanced to $latest while preparing $RELEASE_TAG"
               exit 1
             fi
+            notes=(--generate-notes --notes-start-tag "$PREVIOUS_TAG")
+          fi
+          if [[ "$GITHUB_EVENT_NAME" == workflow_run || "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
             existing=$(git ls-remote --refs origin "refs/tags/$RELEASE_TAG")
             if [[ -n "$existing" ]]; then
               test "${existing%%$'\t'*}" = "$(git rev-parse HEAD)"
             else
               git push origin "HEAD:refs/tags/$RELEASE_TAG"
             fi
-            notes=(--generate-notes --notes-start-tag "$PREVIOUS_TAG")
           fi
           prerelease=()
           if [[ "$RELEASE_TAG" == *-rc.* ]]; then prerelease=(--prerelease); fi

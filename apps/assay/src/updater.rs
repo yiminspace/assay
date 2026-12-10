@@ -1,27 +1,43 @@
+#[cfg(any(unix, test))]
 use std::cmp::Ordering;
 use std::ffi::{OsStr, OsString};
+#[cfg(any(unix, test))]
 use std::fmt;
+#[cfg(unix)]
 use std::fs::{self, File, OpenOptions};
+#[cfg(unix)]
 use std::io::{self, Write};
 #[cfg(unix)]
 use std::os::unix::fs::symlink;
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(unix)]
+use std::path::PathBuf;
+#[cfg(unix)]
 use std::process::{Command, Stdio};
+#[cfg(unix)]
 use std::time::Duration;
 
 use assay_core::{AssayError, Result};
 
+#[cfg(unix)]
 const INSTALLER: &str = include_str!("../../../install.sh");
+#[cfg(unix)]
 const MANAGED_DIR: &str = ".assay";
+#[cfg(unix)]
 const LAUNCHER: &str = ".assay/current";
+#[cfg(unix)]
 const CURRENT: &str = "current";
+#[cfg(unix)]
 const PENDING: &str = "pending";
 const UPDATE_CHECK: &str = "--internal-assay-update-check";
+#[cfg(unix)]
 const CHECK_INTERVAL: Duration = Duration::from_secs(60 * 60);
+#[cfg(unix)]
 const LATEST_RELEASE: &str = "https://api.github.com/repos/yiminspace/assay/releases/latest";
 
+#[cfg(any(unix, test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ReleaseVersion {
     major: u64,
@@ -30,6 +46,7 @@ struct ReleaseVersion {
     rc: Option<u64>,
 }
 
+#[cfg(any(unix, test))]
 impl ReleaseVersion {
     fn parse(raw: &str) -> Result<Self> {
         let (core, rc) = match raw.split_once('-') {
@@ -75,6 +92,7 @@ impl ReleaseVersion {
     }
 }
 
+#[cfg(any(unix, test))]
 fn parse_strict_u64(s: &str) -> Option<u64> {
     if s.is_empty() || (s.len() > 1 && s.starts_with('0')) {
         return None;
@@ -85,6 +103,7 @@ fn parse_strict_u64(s: &str) -> Option<u64> {
     s.parse().ok()
 }
 
+#[cfg(any(unix, test))]
 impl Ord for ReleaseVersion {
     fn cmp(&self, other: &Self) -> Ordering {
         (self.major, self.minor, self.patch)
@@ -98,12 +117,14 @@ impl Ord for ReleaseVersion {
     }
 }
 
+#[cfg(any(unix, test))]
 impl PartialOrd for ReleaseVersion {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
 }
 
+#[cfg(any(unix, test))]
 impl fmt::Display for ReleaseVersion {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}.{}.{}", self.major, self.minor, self.patch)?;
@@ -114,16 +135,19 @@ impl fmt::Display for ReleaseVersion {
     }
 }
 
+#[cfg(unix)]
 struct Install {
     root: PathBuf,
 }
 
+#[cfg(unix)]
 fn target(version: ReleaseVersion) -> PathBuf {
     PathBuf::from("releases")
         .join(version.to_string())
         .join("assay")
 }
 
+#[cfg(unix)]
 impl Install {
     fn for_executable() -> Option<Self> {
         let executable = std::env::current_exe().ok()?.canonicalize().ok()?;
@@ -211,6 +235,7 @@ impl Install {
     }
 }
 
+#[cfg(unix)]
 fn ensure_directory(path: &Path) -> Result<()> {
     match fs::create_dir(path) {
         Ok(()) => Ok(()),
@@ -226,9 +251,33 @@ fn ensure_directory(path: &Path) -> Result<()> {
     }
 }
 
+#[cfg(unix)]
 fn auto_enabled() -> bool {
     std::env::var_os("ASSAY_AUTO_UPDATE").as_deref() != Some(OsStr::new("0"))
         && std::env::var_os("ASSAY_UPDATE_CHECK").as_deref() != Some(OsStr::new("0"))
+}
+
+#[cfg(any(unix, test))]
+fn should_skip_on_start(args: &[OsString]) -> bool {
+    let mut i = 1;
+    while i < args.len() {
+        let Some(arg) = args[i].to_str() else {
+            return false;
+        };
+        if matches!(arg, "--config" | "--data-dir") {
+            i += 2;
+            continue;
+        }
+        if arg.starts_with("--config=") || arg.starts_with("--data-dir=") {
+            i += 1;
+            continue;
+        }
+        return matches!(
+            arg,
+            "update" | "translate-worker" | "--version" | "-V" | "--help" | "-h" | "help"
+        );
+    }
+    false
 }
 
 pub(crate) fn internal_command(args: &[OsString]) -> Option<Result<()>> {
@@ -297,14 +346,7 @@ fn install_release(_directory: &Path, _release: &OsStr, _source: &Path) -> Resul
 
 #[cfg(unix)]
 pub(crate) fn on_start(args: &[OsString]) {
-    if !auto_enabled() {
-        return;
-    }
-    if args
-        .get(1)
-        .and_then(|s| s.to_str())
-        .is_some_and(|cmd| matches!(cmd, "update" | "translate-worker" | "--version" | "-V"))
-    {
+    if !auto_enabled() || should_skip_on_start(args) {
         return;
     }
     let Some(install) = Install::for_executable() else {
@@ -507,6 +549,38 @@ mod tests {
                 "expected err for {bad}"
             );
         }
+    }
+
+    #[test]
+    fn should_skip_on_start_handles_leading_global_flags() {
+        let mk = |items: &[&str]| items.iter().map(OsString::from).collect::<Vec<_>>();
+        assert!(should_skip_on_start(&mk(&[
+            "assay",
+            "--config",
+            "/tmp/config.toml",
+            "--data-dir",
+            "/tmp/data",
+            "translate-worker",
+            "--experiment",
+            "exp_1",
+        ])));
+        assert!(should_skip_on_start(&mk(&[
+            "assay",
+            "--data-dir=/tmp/data",
+            "update",
+        ])));
+        assert!(should_skip_on_start(&mk(&[
+            "assay",
+            "--config",
+            "/tmp/config.toml",
+            "--version",
+        ])));
+        assert!(!should_skip_on_start(&mk(&[
+            "assay",
+            "--data-dir",
+            "/tmp/data",
+            "list",
+        ])));
     }
 
     #[cfg(unix)]
