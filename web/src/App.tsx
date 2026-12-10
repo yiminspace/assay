@@ -9,7 +9,7 @@ import type {
 import { createTransport } from "./lib/transport";
 import { DiffView } from "./components/DiffView";
 import { RunsView } from "./components/RunsView";
-import { IconCheck, IconChevronDown, IconX } from "./components/Icons";
+import { IconAssayMark, IconCheck, IconChevronDown, IconX } from "./components/Icons";
 
 export default function App() {
   const transport = useMemo(() => createTransport(), []);
@@ -535,6 +535,7 @@ export default function App() {
           )}
           {isWide && (
             <div className="as-wide-brand">
+              <IconAssayMark />
               <span className="as-brand-name">Assay</span>
               {detail && <span className="as-wide-title">{detail.experiment.title}</span>}
             </div>

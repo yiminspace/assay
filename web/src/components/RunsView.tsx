@@ -46,6 +46,48 @@ function normalizeScenarioLabel(run: RunRecord): { key: string; label: string } 
   return { key, label };
 }
 
+interface ContEntry {
+  run: RunRecord;
+  turn: number;
+}
+
+function collectDescendants(
+  rootId: string,
+  contMap: Map<string, RunRecord[]>,
+): ContEntry[] {
+  const out: ContEntry[] = [];
+  const visited = new Set<string>([rootId]);
+  const walk = (parentId: string, depth: number) => {
+    const children = [...(contMap.get(parentId) ?? [])].sort((a, b) =>
+      a.created_at.localeCompare(b.created_at),
+    );
+    for (const child of children) {
+      if (visited.has(child.id)) continue;
+      visited.add(child.id);
+      out.push({ run: child, turn: depth });
+      walk(child.id, depth + 1);
+    }
+  };
+  walk(rootId, 2);
+  return out;
+}
+
+function summarizeRunStep(run: RunRecord, turn: number): string {
+  const toolPart =
+    run.summary.tool_calls.length > 0
+      ? run.summary.tool_calls.map((tc) => formatToolCall(tc)).join(", ")
+      : "";
+  if (turn === 1) {
+    if (toolPart) return `模型调用 ${toolPart}`;
+    if (run.summary.text.trim()) return run.summary.text.trim();
+    return "初始回放输出";
+  }
+  const prefix = run.rationale ? `回执 ${run.rationale}` : "续接回放";
+  if (toolPart) return `${prefix} → 调用 ${toolPart}`;
+  if (run.summary.text.trim()) return `${prefix} → ${run.summary.text.trim()}`;
+  return prefix;
+}
+
 function buildBatchesAndMatrix(runs: RunRecord[]) {
   const runIds = new Set(runs.map((r) => r.id));
   const topRuns = runs.filter((r) => !r.parent_run_id || !runIds.has(r.parent_run_id));
@@ -180,6 +222,7 @@ export function RunsView({
   const [loadingRunId, setLoadingRunId] = useState<string | null>(null);
   const [expandedMsgs, setExpandedMsgs] = useState<Record<string, boolean>>({});
   const [copiedUrl, setCopiedUrl] = useState<string | null>(null);
+  const [matrixExpanded, setMatrixExpanded] = useState(true);
 
   const outputAnchorRef = useRef<HTMLDivElement | null>(null);
   const scrollPaneRef = useRef<HTMLDivElement | null>(null);
@@ -311,11 +354,20 @@ export function RunsView({
 
   const passed = isRunPassed(displayedRun);
   const batchConts = activeBatch.runs.flatMap((r, idx) =>
-    (contMap.get(r.id) ?? []).map((c) => ({
+    collectDescendants(r.id, contMap).map(({ run: c, turn }) => ({
       run: c,
       fromRepeat: idx + 1,
+      turn,
     })),
   );
+  const timelineRepeatIdx = inspectingCont
+    ? Math.max(0, Math.min(inspectingCont.fromRepeat - 1, activeBatch.runs.length - 1))
+    : effectiveRepeatIdx;
+  const timelineRootRun = activeBatch.runs[timelineRepeatIdx] ?? activeRun;
+  const activeRunChain: ContEntry[] = [
+    { run: timelineRootRun, turn: 1 },
+    ...collectDescendants(timelineRootRun.id, contMap),
+  ];
   const messages = activeDetail?.messages ?? [];
   const firstOutputIdx = messages.findIndex((m) => m.is_output);
 
@@ -380,6 +432,129 @@ export function RunsView({
     </section>
   );
 
+  const renderWideMatrixTable = () => {
+    if (scenarios.length === 0 || candidates.length === 0) return null;
+    return (
+      <section className="as-matrix-table-card" data-testid="runs-matrix">
+        <div className="as-matrix-table-head">
+          <span className="as-matrix-table-title">
+            场景 × 候选通过率矩阵 · {scenarios.length} 场景 × {candidates.length} 候选
+          </span>
+          <div className="as-matrix-table-right">
+            <span className="as-matrix-table-meta">
+              {totalTopRuns} 次回放
+              {totalContinuations > 0 ? ` · ${totalContinuations} 续接` : ""}
+            </span>
+            <button
+              type="button"
+              className="as-ghost-btn"
+              onClick={() => setMatrixExpanded((v) => !v)}
+            >
+              {matrixExpanded ? "收起" : "展开"}
+            </button>
+          </div>
+        </div>
+        {matrixExpanded && (
+          <div className="as-matrix-table-scroll">
+            <table className="as-matrix-table">
+              <thead>
+                <tr>
+                  <th>评估场景</th>
+                  {candidates.map((c) => (
+                    <th key={c.id} title={c.label}>
+                      {c.label}
+                    </th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody>
+                {scenarios.map((s) => (
+                  <tr key={s.key}>
+                    <td className="as-matrix-scen-cell" title={s.label}>
+                      {s.label}
+                    </td>
+                    {candidates.map((c) => {
+                      const cell = cells.get(`${s.key}::${c.id}`);
+                      if (!cell) {
+                        return (
+                          <td key={c.id}>
+                            <span className="as-matrix-dash">—</span>
+                          </td>
+                        );
+                      }
+                      const tone =
+                        cell.passed === cell.total
+                          ? "is-pass"
+                          : cell.passed > 0
+                            ? "is-partial"
+                            : "is-fail";
+                      const isSelected = activeBatch.key === cell.latestBatchKey;
+                      return (
+                        <td key={c.id}>
+                          <button
+                            type="button"
+                            className={`as-matrix-pill ${tone} ${isSelected ? "is-selected" : ""}`}
+                            data-testid={`matrix-cell-${s.key}-${c.id}`}
+                            onClick={() => selectBatch(cell.latestBatchKey)}
+                          >
+                            {cell.passed}/{cell.total}
+                          </button>
+                        </td>
+                      );
+                    })}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
+    );
+  };
+
+  const renderTurnTimeline = () => {
+    if (activeRunChain.length <= 1) return null;
+    return (
+      <div className="as-turn-timeline" data-testid="run-turn-timeline">
+        {activeRunChain.map(({ run: stepRun, turn }) => {
+          const isCurrent = displayedRun.id === stepRun.id;
+          const stepPassed = isRunPassed(stepRun);
+          const passedAssertCount = stepRun.assertions.filter((a) => a.passed).length;
+          return (
+            <button
+              key={stepRun.id}
+              type="button"
+              className={`as-turn-row ${isCurrent ? "is-active" : ""}`}
+              data-testid={`turn-step-${turn}`}
+              onClick={() => {
+                autoScrolledKeyRef.current = null;
+                if (turn === 1) {
+                  setSelectedRepeatIdx(timelineRepeatIdx);
+                  setInspectingCont(null);
+                } else {
+                  setInspectingCont({ run: stepRun, fromRepeat: timelineRepeatIdx + 1 });
+                }
+                setDetailTab("messages");
+                setExpandedMsgs({});
+              }}
+            >
+              <span className="as-turn-step-badge">Turn {turn}</span>
+              <span className="as-turn-step-summary">{summarizeRunStep(stepRun, turn)}</span>
+              <span className={`as-turn-step-meta ${stepPassed ? "is-pass" : "is-fail"}`}>
+                {stepRun.assertions.length > 0
+                  ? `${stepPassed ? "✓" : "✗"} ${passedAssertCount}/${stepRun.assertions.length} 断言`
+                  : stepPassed
+                    ? "✓ 通过"
+                    : "✗ 未通过"}{" "}
+                · {formatLatency(stepRun.latency_ms)}
+              </span>
+            </button>
+          );
+        })}
+      </div>
+    );
+  };
+
   const renderBatchRows = (compact: boolean) => (
     <section
       className={`as-batch-list ${compact ? "is-compact" : ""}`}
@@ -387,7 +562,10 @@ export function RunsView({
     >
       {batches.map((b) => {
         const allPass = b.passedCount === b.runs.length;
-        const totalCont = b.runs.reduce((acc, r) => acc + (contMap.get(r.id)?.length ?? 0), 0);
+        const totalCont = b.runs.reduce(
+          (acc, r) => acc + collectDescendants(r.id, contMap).length,
+          0,
+        );
         const isSelected = b.key === activeBatch.key;
         return (
           <button
@@ -430,7 +608,7 @@ export function RunsView({
       className={`as-runs-unified ${isWide ? "is-wide" : "is-narrow"}`}
       data-testid="runs-view"
     >
-      {/* Wide desktop: persistent left rail with Matrix + Batch list */}
+      {/* Wide desktop: persistent left rail with Batch list */}
       {isWide && (
         <aside className="as-runs-rail" data-testid="runs-rail">
           <div className="as-runs-nav-content">
@@ -438,7 +616,6 @@ export function RunsView({
               全部 {totalTopRuns} 次回放 · {batches.length} 批
               {totalContinuations > 0 ? ` · ${totalContinuations} 续接` : ""}
             </div>
-            {renderMatrixCards(false)}
             {renderBatchRows(false)}
           </div>
         </aside>
@@ -446,6 +623,7 @@ export function RunsView({
 
       {/* Main Output Stage (always live & auto-located to 本次回放输出) */}
       <div className="as-runs-stage" data-testid="run-detail-view">
+        {isWide && renderWideMatrixTable()}
         {/* Narrow: always-visible, ultra-compact scrollable dock with Matrix on top + Batches below (no toggle) */}
         {!isWide && (
           <div className="as-runs-dock" data-testid="runs-dock">
@@ -514,7 +692,7 @@ export function RunsView({
                 {activeBatch.runs.map((r, idx) => {
                   const ok = isRunPassed(r);
                   const selected = idx === effectiveRepeatIdx;
-                  const repContCount = contMap.get(r.id)?.length ?? 0;
+                  const repContCount = collectDescendants(r.id, contMap).length;
                   return (
                     <button
                       key={r.id}
@@ -598,6 +776,7 @@ export function RunsView({
               {displayedRun.observer_url &&
                 renderObserverActions(displayedRun.observer_url, "run-link")}
             </div>
+            {isWide && renderTurnTimeline()}
           </div>
 
           <div className="as-detail-tabs-row">
@@ -760,12 +939,12 @@ export function RunsView({
 
           {detailTab === "continuations" && !inspectingCont && (
             <div className="as-cont-panel" data-testid="run-continuations-panel">
-              {batchConts.map(({ run: c, fromRepeat }, idx) => (
+              {batchConts.map(({ run: c, fromRepeat, turn }, idx) => (
                 <div key={c.id} className="as-run-card is-continuation">
                   <header className="as-run-head">
                     <div className="as-run-head-left">
                       <span className="as-turn-badge">
-                        续接 #{idx + 1}
+                        Turn {turn} · 续接 #{idx + 1}
                         {activeBatch.runs.length > 1 ? ` · 第 ${fromRepeat} 次` : ""}
                       </span>
                       <span className={`as-status-pill ${isRunPassed(c) ? "is-pass" : "is-fail"}`}>

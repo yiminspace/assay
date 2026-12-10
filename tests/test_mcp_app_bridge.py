@@ -155,7 +155,7 @@ def test_mcp_app_bridge_send_message_and_model_context() -> None:
                 app_frame = page.frame_locator("#app")
                 app_frame.locator('[data-testid="hunk-hunk_1"]').wait_for(timeout=10000)
 
-                # Verify Voyage theme tokens survive MCP host theme sync (data-theme must stay "slate")
+                # Verify Voyage theme tokens survive MCP host theme sync (data-theme must stay "github")
                 theme_state = app_frame.locator("html").evaluate(
                     """(el) => ({
                         theme: el.getAttribute('data-theme'),
@@ -165,7 +165,7 @@ def test_mcp_app_bridge_send_message_and_model_context() -> None:
                         ok: getComputedStyle(el).getPropertyValue('--ok').trim(),
                     })"""
                 )
-                assert theme_state["theme"] == "slate", f"Voyage theme clobbered: {theme_state}"
+                assert theme_state["theme"] == "github", f"Voyage theme clobbered: {theme_state}"
                 assert theme_state["mode"] == "dark"
                 assert theme_state["acc"] and theme_state["red"] and theme_state["ok"], f"Missing Voyage tokens: {theme_state}"
 
