@@ -141,6 +141,7 @@ jobs:
 
   build:
     needs: validate
+    if: ${{ !cancelled() && needs.validate.result == 'success' }}
     strategy:
       fail-fast: false
       matrix:
