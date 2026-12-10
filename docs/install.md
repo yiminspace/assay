@@ -1,7 +1,7 @@
 # Install and upgrade Assay
 
 Supported release artifacts: macOS 11+ Apple Silicon (`arm64`).
-Other platforms (Intel macOS, Linux, Windows) can build from source via `make install-web && make install`.
+Intel macOS and Linux users can build from source via `make install-web && make install`; on Windows, build manually (`cd web && npm install && npm run build:all && cd .. && cargo build --release -p assay-cli`) or use WSL.
 
 ## Native binary (no Rust or Node toolchain)
 
