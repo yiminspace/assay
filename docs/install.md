@@ -1,7 +1,7 @@
 # Install and upgrade Assay
 
-Supported release artifacts: macOS 11+ arm64/x86_64 and Linux glibc 2.28+ arm64/x86_64.
-Windows and musl/Alpine binaries are not part of this release.
+Supported release artifacts: macOS 11+ Apple Silicon (`arm64`).
+Other platforms (Intel macOS, Linux, Windows) can build from source via `make install-web && make install`.
 
 ## Native binary (no Rust or Node toolchain)
 
@@ -62,7 +62,8 @@ version alone, and breaking changes stop automatic release so major upgrades can
 be coordinated manually.
 
 The workflow prepares version metadata on a temporary release branch and
-validates the candidate archives on all four platforms, including the installer,
-standalone CLI, stdio MCP App server, and embedded browser GUI. It then tags and
-publishes those exact archives and checksums. Manual releases can also be
-triggered via `git tag` push or `workflow_dispatch` with an explicit version tag.
+validates the candidate macOS Apple Silicon (`arm64`) archive, including the
+installer, standalone CLI, stdio MCP App server, and embedded browser GUI. It
+then tags and publishes that exact archive and checksums. Manual releases can
+also be triggered via `git tag` push or `workflow_dispatch` with an explicit
+version tag.

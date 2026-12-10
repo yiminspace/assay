@@ -147,7 +147,7 @@ timeout_seconds = 120
 
 ## 快速开始
 
-在 macOS 或 Linux（`arm64` / `x86_64`）上一行安装原生单二进制（无需本地 Rust 或 Node.js 工具链）：
+在 macOS Apple Silicon（`arm64`）上一行安装原生单二进制（无需本地 Rust 或 Node.js 工具链）：
 
 ```sh
 curl -fsSL https://yiminspace.github.io/assay/install.sh | sh
