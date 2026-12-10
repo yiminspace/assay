@@ -75,11 +75,19 @@ def local_target(root: Path, source: Path, link: str) -> tuple[Path, str] | None
         link = urljoin(PAGES + source.relative_to(site).as_posix(), link)
     url = urlsplit(link)
     path = unquote(url.path)
-    if url.hostname == "yiminspace.github.io" and (path == "/assay" or path.startswith("/assay/")):
-        relative = path.removeprefix("/assay").lstrip("/")
-        target = site / relative
-        if target.is_dir():
-            target /= "index.html"
+    if url.hostname == "yiminspace.github.io":
+        if path == "/assay" or path.startswith("/assay/"):
+            relative = path.removeprefix("/assay").lstrip("/")
+            target = (site / relative).resolve()
+            if not target.is_relative_to(site.resolve()):
+                return target, unquote(url.fragment)
+            if target.is_dir():
+                target /= "index.html"
+        elif source.is_relative_to(site):
+            # Root-relative or escaped ../ links inside site/ break under /assay/ Pages subpath.
+            return (root / "__invalid_site_path__").resolve(), unquote(url.fragment)
+        else:
+            return None
     elif url.hostname == "github.com":
         if match := re.fullmatch(r"/yiminspace/assay/(?:blob|tree)/main/(.+)", path):
             target = root / match[1]

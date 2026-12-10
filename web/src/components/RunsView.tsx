@@ -58,7 +58,9 @@ function collectDescendants(
   const out: ContEntry[] = [];
   const visited = new Set<string>([rootId]);
   const walk = (parentId: string, depth: number) => {
-    const children = contMap.get(parentId) ?? [];
+    const children = [...(contMap.get(parentId) ?? [])].sort((a, b) =>
+      a.created_at.localeCompare(b.created_at),
+    );
     for (const child of children) {
       if (visited.has(child.id)) continue;
       visited.add(child.id);
@@ -358,9 +360,13 @@ export function RunsView({
       turn,
     })),
   );
+  const timelineRepeatIdx = inspectingCont
+    ? Math.max(0, Math.min(inspectingCont.fromRepeat - 1, activeBatch.runs.length - 1))
+    : effectiveRepeatIdx;
+  const timelineRootRun = activeBatch.runs[timelineRepeatIdx] ?? activeRun;
   const activeRunChain: ContEntry[] = [
-    { run: activeRun, turn: 1 },
-    ...collectDescendants(activeRun.id, contMap),
+    { run: timelineRootRun, turn: 1 },
+    ...collectDescendants(timelineRootRun.id, contMap),
   ];
   const messages = activeDetail?.messages ?? [];
   const firstOutputIdx = messages.findIndex((m) => m.is_output);
@@ -523,9 +529,10 @@ export function RunsView({
               onClick={() => {
                 autoScrolledKeyRef.current = null;
                 if (turn === 1) {
+                  setSelectedRepeatIdx(timelineRepeatIdx);
                   setInspectingCont(null);
                 } else {
-                  setInspectingCont({ run: stepRun, fromRepeat: effectiveRepeatIdx + 1 });
+                  setInspectingCont({ run: stepRun, fromRepeat: timelineRepeatIdx + 1 });
                 }
                 setDetailTab("messages");
                 setExpandedMsgs({});
