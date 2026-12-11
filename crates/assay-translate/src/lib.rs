@@ -343,6 +343,33 @@ enum AlignedSegment {
     Changed { before: String, after: String },
 }
 
+fn is_non_sentence_period(text: &str, dot_idx: usize) -> bool {
+    let line_start = text[..dot_idx].rfind('\n').map_or(0, |pos| pos + 1);
+    let line_prefix = text[line_start..dot_idx].trim_start();
+    if !line_prefix.is_empty() && line_prefix.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+
+    let token_start = text[line_start..dot_idx]
+        .rfind(|c: char| c.is_whitespace() || matches!(c, '(' | '[' | '"' | '\'' | '“'))
+        .map_or(line_start, |rel| line_start + rel + 1);
+    let token = &text[token_start..=dot_idx];
+    matches!(
+        token.to_ascii_lowercase().as_str(),
+        "e.g."
+            | "i.e."
+            | "etc."
+            | "vs."
+            | "mr."
+            | "mrs."
+            | "ms."
+            | "dr."
+            | "prof."
+            | "no."
+            | "fig."
+    )
+}
+
 fn split_into_sentence_units(text: &str) -> Vec<&str> {
     if text.is_empty() {
         return Vec::new();
@@ -383,6 +410,9 @@ fn split_into_sentence_units(text: &str) -> Vec<&str> {
             continue;
         }
         if matches!(ch, '.' | '!' | '?') {
+            if ch == '.' && is_non_sentence_period(text, idx) {
+                continue;
+            }
             let after_punct = idx + 1;
             let mut ws_end = after_punct;
             while ws_end < bytes.len() && matches!(bytes[ws_end], b' ' | b'\t') {
@@ -515,9 +545,14 @@ fn build_aligned_segments(before: &str, after: &str) -> Option<Vec<AlignedSegmen
     }
 }
 
-fn split_trailing_newlines(text: &str) -> (&str, &str) {
-    let trimmed = text.trim_end_matches('\n');
-    (trimmed, &text[trimmed.len()..])
+fn split_outer_whitespace(text: &str) -> (&str, &str, &str) {
+    let leading_len = text.len() - text.trim_start().len();
+    let leading = &text[..leading_len];
+    let rest = &text[leading_len..];
+    let without_trailing_nl = rest.trim_end_matches('\n');
+    let trailing_nl = &rest[without_trailing_nl.len()..];
+    let body = without_trailing_nl.trim_end();
+    (leading, body, trailing_nl)
 }
 
 enum SegmentSlot {
@@ -528,11 +563,14 @@ enum SegmentSlot {
     },
     TranslatedEqual {
         sub_idx: usize,
+        leading_ws: String,
         trailing_newlines: String,
     },
     TranslatedChanged {
         sub_idx: usize,
+        before_leading_ws: String,
         before_trailing_newlines: String,
+        after_leading_ws: String,
         after_trailing_newlines: String,
     },
 }
@@ -612,15 +650,16 @@ async fn translate_rows_in(
                         if text.trim().is_empty() {
                             slots.push(SegmentSlot::RawEqual(text));
                         } else {
-                            let (body, nl) = split_trailing_newlines(&text);
+                            let (leading_ws, body, nl) = split_outer_whitespace(&text);
                             let sub_idx = sub_rows.len();
                             sub_rows.push(RowInput {
                                 id: format!("{}__eq_{seg_idx}", row.id),
-                                before: body.trim().to_string(),
+                                before: body.to_string(),
                                 after: String::new(),
                             });
                             slots.push(SegmentSlot::TranslatedEqual {
                                 sub_idx,
+                                leading_ws: leading_ws.to_string(),
                                 trailing_newlines: nl.to_string(),
                             });
                         }
@@ -629,17 +668,21 @@ async fn translate_rows_in(
                         if before.trim().is_empty() && after.trim().is_empty() {
                             slots.push(SegmentSlot::RawChanged { before, after });
                         } else {
-                            let (before_body, before_nl) = split_trailing_newlines(&before);
-                            let (after_body, after_nl) = split_trailing_newlines(&after);
+                            let (before_leading, before_body, before_nl) =
+                                split_outer_whitespace(&before);
+                            let (after_leading, after_body, after_nl) =
+                                split_outer_whitespace(&after);
                             let sub_idx = sub_rows.len();
                             sub_rows.push(RowInput {
                                 id: format!("{}__chg_{seg_idx}", row.id),
-                                before: before_body.trim().to_string(),
-                                after: after_body.trim().to_string(),
+                                before: before_body.to_string(),
+                                after: after_body.to_string(),
                             });
                             slots.push(SegmentSlot::TranslatedChanged {
                                 sub_idx,
+                                before_leading_ws: before_leading.to_string(),
                                 before_trailing_newlines: before_nl.to_string(),
+                                after_leading_ws: after_leading.to_string(),
                                 after_trailing_newlines: after_nl.to_string(),
                             });
                         }
@@ -687,29 +730,32 @@ async fn translate_rows_in(
                         }
                         SegmentSlot::TranslatedEqual {
                             sub_idx,
+                            leading_ws,
                             trailing_newlines,
                         } => {
                             let text = translated[sub_idx].before.trim();
+                            before_zh.push_str(&leading_ws);
                             before_zh.push_str(text);
                             before_zh.push_str(&trailing_newlines);
+                            after_zh.push_str(&leading_ws);
                             after_zh.push_str(text);
                             after_zh.push_str(&trailing_newlines);
                         }
                         SegmentSlot::TranslatedChanged {
                             sub_idx,
+                            before_leading_ws,
                             before_trailing_newlines,
+                            after_leading_ws,
                             after_trailing_newlines,
                         } => {
                             let b = translated[sub_idx].before.trim();
-                            if !b.is_empty() {
-                                before_zh.push_str(b);
-                                before_zh.push_str(&before_trailing_newlines);
-                            }
+                            before_zh.push_str(&before_leading_ws);
+                            before_zh.push_str(b);
+                            before_zh.push_str(&before_trailing_newlines);
                             let a = translated[sub_idx].after.trim();
-                            if !a.is_empty() {
-                                after_zh.push_str(a);
-                                after_zh.push_str(&after_trailing_newlines);
-                            }
+                            after_zh.push_str(&after_leading_ws);
+                            after_zh.push_str(a);
+                            after_zh.push_str(&after_trailing_newlines);
                         }
                     }
                 }
@@ -1228,6 +1274,93 @@ mod tests {
         assert_eq!(
             out[0].after,
             "先建立入口前提条件。安装缺失应用属于入口前提条件。在返回句柄上继续并检查结果。"
+        );
+    }
+
+    #[test]
+    fn keeps_markdown_numbered_list_markers_and_abbreviations_intact() {
+        let text =
+            "1. Always check e.g. Settings first.\n  2. Verify the returned state carefully.\n";
+        let units = split_into_sentence_units(text);
+        assert_eq!(
+            units,
+            vec![
+                "1. Always check e.g. Settings first.\n",
+                "  2. Verify the returned state carefully.\n",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn preserves_leading_blank_lines_indentation_and_newline_only_changed_side() {
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(|Json(body): Json<Value>| async move {
+                let user_content = body["messages"][1]["content"].as_str().unwrap();
+                let req: Value = serde_json::from_str(user_content).unwrap();
+                let mut out_rows = Vec::new();
+                for row in req["rows"].as_array().unwrap() {
+                    let id = row["id"].as_str().unwrap();
+                    let b = row["before"].as_str().unwrap();
+                    let a = row["after"].as_str().unwrap();
+                    let b_zh = if b.is_empty() {
+                        ""
+                    } else if b.contains("Shared bullet") {
+                        "- 共享条目内容，用于验证缩进与空行保留。"
+                    } else {
+                        "首行说明。"
+                    };
+                    let a_zh = if a.is_empty() {
+                        ""
+                    } else {
+                        "新增说明行。"
+                    };
+                    out_rows.push(json!({"id": id, "before": b_zh, "after": a_zh}));
+                }
+                Json(json!({
+                    "choices": [{
+                        "message": {
+                            "content": serde_json::to_string(&json!({"rows": out_rows})).unwrap()
+                        }
+                    }]
+                }))
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let cfg = TranslateConfig {
+            base_url: format!("http://{addr}/v1"),
+            model: "test-model".into(),
+            api: "chat".into(),
+            thinking: "disabled".into(),
+            auth: "none".into(),
+            api_key_env: None,
+            credential_command: None,
+            timeout_seconds: 10,
+        };
+        let before = "First line.\n\n  - Shared bullet item with enough length to stay shared across both versions of the prompt.\n";
+        let after = "First line.\nInserted note line.\n\n  - Shared bullet item with enough length to stay shared across both versions of the prompt.\n";
+        let out = translate_rows(
+            &cfg,
+            &[RowInput {
+                id: "h_ws".into(),
+                before: before.into(),
+                after: after.into(),
+            }],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            out[0].before,
+            "首行说明。\n\n  - 共享条目内容，用于验证缩进与空行保留。\n"
+        );
+        assert_eq!(
+            out[0].after,
+            "首行说明。\n新增说明行。\n\n  - 共享条目内容，用于验证缩进与空行保留。\n"
         );
     }
 }
