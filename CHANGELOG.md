@@ -28,5 +28,6 @@ All notable changes to Assay will be documented in this file.
 - Synchronize standalone browser URL query parameters (`?experiment=<id>&tab=runs&candidate=<id>`) with active experiment/tab/candidate selection (defaulting to the latest candidate) and support `popstate` browser navigation.
 - Normalize trailing newlines in prompt and tool line-diffs to prevent spurious last-line delete/insert pairs on appended sections, and prefer new `# Heading` titles inside added hunks.
 - Suppress word-level `<mark>` highlights on pure addition/deletion diff blocks and clamp oversized hunks (>14 lines or >1400 chars) with an inline expand/collapse toggle.
+- Split long single-line or multi-sentence hunks along English sentence-diff boundaries before translation so shared prose is translated once and reused identically on both sides, eliminating cross-side drift and hallucinated clauses.
 - Remove shared-process `last_conversation_id` fallback in `McpServer::tool_get_state` so concurrent IDE conversations sharing one `assay mcp` process never hijack another conversation's side panel.
 - Default MCP App `open_assay` updates and experiment switches to the current `adopted_candidate_id` (`待落码`) instead of staying pinned on an older previously viewed candidate.

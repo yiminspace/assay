@@ -14,6 +14,7 @@ use regex::Regex;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use similar::{DiffOp, TextDiff};
 
 const SYSTEM_PROMPT: &str = r#"Translate the supplied prompt changes into Chinese.
 Return ONLY JSON with this shape:
@@ -38,7 +39,9 @@ pub struct RowInput {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RowOutput {
     pub id: String,
+    #[serde(default)]
     pub before: String,
+    #[serde(default)]
     pub after: String,
 }
 
@@ -331,6 +334,290 @@ async fn call_translate_llm(
         })
 }
 
+const MIN_SHARED_SEGMENT_BYTES: usize = 80;
+const MAX_EQUAL_SEGMENT_BYTES: usize = 900;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AlignedSegment {
+    Equal(String),
+    Changed { before: String, after: String },
+}
+
+fn is_non_sentence_period(text: &str, dot_idx: usize) -> bool {
+    let line_start = text[..dot_idx].rfind('\n').map_or(0, |pos| pos + 1);
+    let line_prefix = text[line_start..dot_idx].trim_start();
+    if !line_prefix.is_empty() && line_prefix.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+
+    let token_start = text[line_start..dot_idx]
+        .rfind(|c: char| c.is_whitespace() || matches!(c, '(' | '[' | '"' | '\'' | '“'))
+        .map_or(line_start, |rel| line_start + rel + 1);
+    let token = &text[token_start..=dot_idx];
+    matches!(
+        token.to_ascii_lowercase().as_str(),
+        "e.g."
+            | "i.e."
+            | "etc."
+            | "vs."
+            | "mr."
+            | "mrs."
+            | "ms."
+            | "dr."
+            | "prof."
+            | "no."
+            | "fig."
+    )
+}
+
+fn split_into_sentence_units(text: &str) -> Vec<&str> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let mut units = Vec::new();
+    let mut start = 0usize;
+    let mut in_backticks = false;
+    let bytes = text.as_bytes();
+    let mut chars = text.char_indices().peekable();
+
+    while let Some((idx, ch)) = chars.next() {
+        if ch == '`' {
+            in_backticks = !in_backticks;
+            continue;
+        }
+        if ch == '\n' {
+            let end = idx + 1;
+            units.push(&text[start..end]);
+            start = end;
+            in_backticks = false;
+            continue;
+        }
+        if in_backticks {
+            continue;
+        }
+        if matches!(ch, '。' | '！' | '？') {
+            let mut end = idx + ch.len_utf8();
+            while let Some(&(next_idx, next_ch)) = chars.peek() {
+                if next_ch == ' ' || next_ch == '\t' {
+                    chars.next();
+                    end = next_idx + 1;
+                } else {
+                    break;
+                }
+            }
+            units.push(&text[start..end]);
+            start = end;
+            continue;
+        }
+        if matches!(ch, '.' | '!' | '?') {
+            if ch == '.' && is_non_sentence_period(text, idx) {
+                continue;
+            }
+            let after_punct = idx + 1;
+            let mut ws_end = after_punct;
+            while ws_end < bytes.len() && matches!(bytes[ws_end], b' ' | b'\t') {
+                ws_end += 1;
+            }
+            if ws_end > after_punct && ws_end < text.len() {
+                let next_ch = text[ws_end..].chars().next().unwrap_or('\0');
+                let starts_sentence = next_ch.is_uppercase()
+                    || matches!(next_ch, '`' | '"' | '\'' | '“' | '[' | '(')
+                    || !next_ch.is_ascii();
+                if starts_sentence {
+                    while let Some(&(next_idx, _)) = chars.peek() {
+                        if next_idx < ws_end {
+                            chars.next();
+                        } else {
+                            break;
+                        }
+                    }
+                    units.push(&text[start..ws_end]);
+                    start = ws_end;
+                }
+            }
+        }
+    }
+
+    if start < text.len() {
+        units.push(&text[start..]);
+    }
+    units
+}
+
+fn push_equal_chunks(out: &mut Vec<AlignedSegment>, units: &[&str]) {
+    let mut buf = String::new();
+    for unit in units {
+        if !buf.is_empty() && buf.len() + unit.len() > MAX_EQUAL_SEGMENT_BYTES {
+            out.push(AlignedSegment::Equal(std::mem::take(&mut buf)));
+        }
+        buf.push_str(unit);
+    }
+    if !buf.is_empty() {
+        out.push(AlignedSegment::Equal(buf));
+    }
+}
+
+fn build_aligned_segments(before: &str, after: &str) -> Option<Vec<AlignedSegment>> {
+    if before.trim().is_empty() || after.trim().is_empty() || before.trim() == after.trim() {
+        return None;
+    }
+    let before_units = split_into_sentence_units(before);
+    let after_units = split_into_sentence_units(after);
+    if before_units.len() <= 1 && after_units.len() <= 1 {
+        return None;
+    }
+
+    let diff = TextDiff::from_slices(&before_units, &after_units);
+    let mut segments: Vec<AlignedSegment> = Vec::new();
+    let mut pending_before = String::new();
+    let mut pending_after = String::new();
+    let mut shared_non_ws_bytes = 0usize;
+    let mut has_changed = false;
+
+    let flush_pending = |segments: &mut Vec<AlignedSegment>,
+                         pending_before: &mut String,
+                         pending_after: &mut String,
+                         has_changed: &mut bool| {
+        if !pending_before.is_empty() || !pending_after.is_empty() {
+            *has_changed = true;
+            segments.push(AlignedSegment::Changed {
+                before: std::mem::take(pending_before),
+                after: std::mem::take(pending_after),
+            });
+        }
+    };
+
+    for op in diff.ops() {
+        match *op {
+            DiffOp::Equal { old_index, len, .. } => {
+                flush_pending(
+                    &mut segments,
+                    &mut pending_before,
+                    &mut pending_after,
+                    &mut has_changed,
+                );
+                let slice = &before_units[old_index..old_index + len];
+                for u in slice {
+                    shared_non_ws_bytes += u.trim().len();
+                }
+                push_equal_chunks(&mut segments, slice);
+            }
+            DiffOp::Delete {
+                old_index, old_len, ..
+            } => {
+                for u in &before_units[old_index..old_index + old_len] {
+                    pending_before.push_str(u);
+                }
+            }
+            DiffOp::Insert {
+                new_index, new_len, ..
+            } => {
+                for u in &after_units[new_index..new_index + new_len] {
+                    pending_after.push_str(u);
+                }
+            }
+            DiffOp::Replace {
+                old_index,
+                old_len,
+                new_index,
+                new_len,
+            } => {
+                for u in &before_units[old_index..old_index + old_len] {
+                    pending_before.push_str(u);
+                }
+                for u in &after_units[new_index..new_index + new_len] {
+                    pending_after.push_str(u);
+                }
+            }
+        }
+    }
+    flush_pending(
+        &mut segments,
+        &mut pending_before,
+        &mut pending_after,
+        &mut has_changed,
+    );
+
+    if shared_non_ws_bytes >= MIN_SHARED_SEGMENT_BYTES && has_changed {
+        Some(segments)
+    } else {
+        None
+    }
+}
+
+fn split_outer_whitespace(text: &str) -> (&str, &str, &str) {
+    let leading_len = text.len() - text.trim_start().len();
+    let leading = &text[..leading_len];
+    let rest = &text[leading_len..];
+    let without_trailing_nl = rest.trim_end_matches('\n');
+    let trailing_nl = &rest[without_trailing_nl.len()..];
+    let body = without_trailing_nl.trim_end();
+    (leading, body, trailing_nl)
+}
+
+enum SegmentSlot {
+    RawEqual(String),
+    RawChanged {
+        before: String,
+        after: String,
+    },
+    TranslatedEqual {
+        sub_idx: usize,
+        leading_ws: String,
+        trailing_newlines: String,
+    },
+    TranslatedChanged {
+        sub_idx: usize,
+        before_leading_ws: String,
+        before_trailing_newlines: String,
+        after_leading_ws: String,
+        after_trailing_newlines: String,
+    },
+}
+
+enum RowPlan {
+    Direct { id: String, sub_idx: usize },
+    Segmented { id: String, slots: Vec<SegmentSlot> },
+}
+
+async fn translate_sub_rows(
+    cfg: &TranslateConfig,
+    token: &str,
+    rows: &[RowInput],
+) -> Result<Vec<RowOutput>> {
+    let mut results = Vec::with_capacity(rows.len());
+    for batch in chunk_rows(rows) {
+        let raw = call_translate_llm(cfg, token, &batch).await?;
+        let mut parsed = parse_and_validate_rows(&raw, &batch)?;
+        // If before != after but translated identically, retry each side in its own independent request
+        for (orig, out) in batch.iter().zip(parsed.iter_mut()) {
+            if orig.before.trim() != orig.after.trim()
+                && !out.before.is_empty()
+                && out.before == out.after
+            {
+                let before_req = [RowInput {
+                    id: format!("{}_before", orig.id),
+                    before: orig.before.clone(),
+                    after: String::new(),
+                }];
+                let after_req = [RowInput {
+                    id: format!("{}_after", orig.id),
+                    before: String::new(),
+                    after: orig.after.clone(),
+                }];
+                let raw_before = call_translate_llm(cfg, token, &before_req).await?;
+                let before_rows = parse_and_validate_rows(&raw_before, &before_req)?;
+                let raw_after = call_translate_llm(cfg, token, &after_req).await?;
+                let after_rows = parse_and_validate_rows(&raw_after, &after_req)?;
+                out.before = before_rows[0].before.clone();
+                out.after = after_rows[0].after.clone();
+            }
+        }
+        results.extend(parsed);
+    }
+    Ok(results)
+}
+
 pub async fn translate_rows(cfg: &TranslateConfig, rows: &[RowInput]) -> Result<Vec<RowOutput>> {
     let lock_dir = AssayPaths::resolve(None, None).data_dir;
     translate_rows_in(cfg, rows, &lock_dir).await
@@ -350,36 +637,135 @@ async fn translate_rows_in(
         tokio::task::spawn_blocking(move || resolve_credential_in(&cfg_clone, &lock_dir_buf))
             .await
             .map_err(|e| AssayError::Provider(format!("credential task failed: {e}")))??;
-    let mut results = Vec::with_capacity(rows.len());
 
-    for batch in chunk_rows(rows) {
-        let raw = call_translate_llm(cfg, &token, &batch).await?;
-        let mut parsed = parse_and_validate_rows(&raw, &batch)?;
-        // If before != after but translated identically, retry each side in its own independent request
-        for (orig, out) in batch.iter().zip(parsed.iter_mut()) {
-            if orig.before.trim() != orig.after.trim()
-                && !out.before.is_empty()
-                && out.before == out.after
-            {
-                let before_req = [RowInput {
-                    id: format!("{}_before", orig.id),
-                    before: orig.before.clone(),
-                    after: String::new(),
-                }];
-                let after_req = [RowInput {
-                    id: format!("{}_after", orig.id),
-                    before: String::new(),
-                    after: orig.after.clone(),
-                }];
-                let raw_before = call_translate_llm(cfg, &token, &before_req).await?;
-                let before_rows = parse_and_validate_rows(&raw_before, &before_req)?;
-                let raw_after = call_translate_llm(cfg, &token, &after_req).await?;
-                let after_rows = parse_and_validate_rows(&raw_after, &after_req)?;
-                out.before = before_rows[0].before.clone();
-                out.after = after_rows[0].after.clone();
+    let mut sub_rows: Vec<RowInput> = Vec::new();
+    let mut plans: Vec<RowPlan> = Vec::with_capacity(rows.len());
+
+    for row in rows {
+        if let Some(segments) = build_aligned_segments(&row.before, &row.after) {
+            let mut slots = Vec::with_capacity(segments.len());
+            for (seg_idx, seg) in segments.into_iter().enumerate() {
+                match seg {
+                    AlignedSegment::Equal(text) => {
+                        if text.trim().is_empty() {
+                            slots.push(SegmentSlot::RawEqual(text));
+                        } else {
+                            let (leading_ws, body, nl) = split_outer_whitespace(&text);
+                            let sub_idx = sub_rows.len();
+                            sub_rows.push(RowInput {
+                                id: format!("{}__eq_{seg_idx}", row.id),
+                                before: body.to_string(),
+                                after: String::new(),
+                            });
+                            slots.push(SegmentSlot::TranslatedEqual {
+                                sub_idx,
+                                leading_ws: leading_ws.to_string(),
+                                trailing_newlines: nl.to_string(),
+                            });
+                        }
+                    }
+                    AlignedSegment::Changed { before, after } => {
+                        if before.trim().is_empty() && after.trim().is_empty() {
+                            slots.push(SegmentSlot::RawChanged { before, after });
+                        } else {
+                            let (before_leading, before_body, before_nl) =
+                                split_outer_whitespace(&before);
+                            let (after_leading, after_body, after_nl) =
+                                split_outer_whitespace(&after);
+                            let sub_idx = sub_rows.len();
+                            sub_rows.push(RowInput {
+                                id: format!("{}__chg_{seg_idx}", row.id),
+                                before: before_body.to_string(),
+                                after: after_body.to_string(),
+                            });
+                            slots.push(SegmentSlot::TranslatedChanged {
+                                sub_idx,
+                                before_leading_ws: before_leading.to_string(),
+                                before_trailing_newlines: before_nl.to_string(),
+                                after_leading_ws: after_leading.to_string(),
+                                after_trailing_newlines: after_nl.to_string(),
+                            });
+                        }
+                    }
+                }
+            }
+            plans.push(RowPlan::Segmented {
+                id: row.id.clone(),
+                slots,
+            });
+        } else {
+            let sub_idx = sub_rows.len();
+            sub_rows.push(row.clone());
+            plans.push(RowPlan::Direct {
+                id: row.id.clone(),
+                sub_idx,
+            });
+        }
+    }
+
+    let translated = translate_sub_rows(cfg, &token, &sub_rows).await?;
+    let mut results = Vec::with_capacity(rows.len());
+    for plan in plans {
+        match plan {
+            RowPlan::Direct { id, sub_idx } => {
+                let out = &translated[sub_idx];
+                results.push(RowOutput {
+                    id,
+                    before: out.before.clone(),
+                    after: out.after.clone(),
+                });
+            }
+            RowPlan::Segmented { id, slots } => {
+                let mut before_zh = String::new();
+                let mut after_zh = String::new();
+                for slot in slots {
+                    match slot {
+                        SegmentSlot::RawEqual(raw) => {
+                            before_zh.push_str(&raw);
+                            after_zh.push_str(&raw);
+                        }
+                        SegmentSlot::RawChanged { before, after } => {
+                            before_zh.push_str(&before);
+                            after_zh.push_str(&after);
+                        }
+                        SegmentSlot::TranslatedEqual {
+                            sub_idx,
+                            leading_ws,
+                            trailing_newlines,
+                        } => {
+                            let text = translated[sub_idx].before.trim();
+                            before_zh.push_str(&leading_ws);
+                            before_zh.push_str(text);
+                            before_zh.push_str(&trailing_newlines);
+                            after_zh.push_str(&leading_ws);
+                            after_zh.push_str(text);
+                            after_zh.push_str(&trailing_newlines);
+                        }
+                        SegmentSlot::TranslatedChanged {
+                            sub_idx,
+                            before_leading_ws,
+                            before_trailing_newlines,
+                            after_leading_ws,
+                            after_trailing_newlines,
+                        } => {
+                            let b = translated[sub_idx].before.trim();
+                            before_zh.push_str(&before_leading_ws);
+                            before_zh.push_str(b);
+                            before_zh.push_str(&before_trailing_newlines);
+                            let a = translated[sub_idx].after.trim();
+                            after_zh.push_str(&after_leading_ws);
+                            after_zh.push_str(a);
+                            after_zh.push_str(&after_trailing_newlines);
+                        }
+                    }
+                }
+                results.push(RowOutput {
+                    id,
+                    before: before_zh,
+                    after: after_zh,
+                });
             }
         }
-        results.extend(parsed);
     }
     Ok(results)
 }
@@ -566,6 +952,19 @@ mod tests {
             after: String::new(),
         };
         assert!(has_untranslated_prose(&orig, &bad));
+    }
+
+    #[test]
+    fn allows_omitted_empty_side_in_model_json_response() {
+        let expected = vec![RowInput {
+            id: "r1__eq_0".into(),
+            before: "Open Settings.".into(),
+            after: String::new(),
+        }];
+        let raw = r#"{"rows":[{"id":"r1__eq_0","before":"打开设置。"}]}"#;
+        let out = parse_and_validate_rows(raw, &expected).expect("empty after may be omitted");
+        assert_eq!(out[0].before, "打开设置。");
+        assert_eq!(out[0].after, "");
     }
 
     #[tokio::test]
@@ -773,5 +1172,195 @@ mod tests {
             after: "Check prerequisite before opening Settings.".into(),
         }];
         assert!(translate_rows(&cfg, &rows).await.is_err());
+    }
+
+    #[test]
+    fn splits_long_paragraph_insertion_into_shared_and_inserted_segments() {
+        let before = "Establish the task entry's prerequisites before its dependent actions. \
+            Use `com.android.vending` when needed for store launches. \
+            Continue on the returned handle and inspect the resulting destination before finishing.";
+        let after = "Establish the task entry's prerequisites before its dependent actions. \
+            Installing a missing app is an entry prerequisite rather than an unauthorized change. \
+            Use `com.android.vending` when needed for store launches. \
+            Continue on the returned handle and inspect the resulting destination before finishing.";
+
+        let segs = build_aligned_segments(before, after).expect("should segment long shared prose");
+        assert_eq!(segs.len(), 3);
+        assert!(matches!(&segs[0], AlignedSegment::Equal(s) if s.contains("Establish the task")));
+        assert!(matches!(
+            &segs[1],
+            AlignedSegment::Changed { before, after }
+                if before.is_empty() && after.contains("Installing a missing app")
+        ));
+        assert!(
+            matches!(&segs[2], AlignedSegment::Equal(s) if s.contains("`com.android.vending`"))
+        );
+    }
+
+    #[tokio::test]
+    async fn translates_segmented_long_paragraph_reusing_shared_translations() {
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(|Json(body): Json<Value>| async move {
+                let user_content = body["messages"][1]["content"].as_str().unwrap();
+                let req: Value = serde_json::from_str(user_content).unwrap();
+                let mut out_rows = Vec::new();
+                for row in req["rows"].as_array().unwrap() {
+                    let id = row["id"].as_str().unwrap();
+                    let b = row["before"].as_str().unwrap();
+                    let a = row["after"].as_str().unwrap();
+                    if id.contains("__eq_") {
+                        assert!(a.is_empty(), "equal segment must be single-sided");
+                        let zh = if b.contains("Establish") {
+                            "先建立入口前提条件。"
+                        } else {
+                            "在返回句柄上继续并检查结果。"
+                        };
+                        out_rows.push(json!({"id": id, "before": zh, "after": ""}));
+                    } else {
+                        assert!(b.is_empty(), "pure insertion must keep before empty");
+                        out_rows.push(json!({
+                            "id": id,
+                            "before": "",
+                            "after": "安装缺失应用属于入口前提条件。"
+                        }));
+                    }
+                }
+                Json(json!({
+                    "choices": [{
+                        "message": {
+                            "content": serde_json::to_string(&json!({"rows": out_rows})).unwrap()
+                        }
+                    }]
+                }))
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let cfg = TranslateConfig {
+            base_url: format!("http://{addr}/v1"),
+            model: "test-model".into(),
+            api: "chat".into(),
+            thinking: "disabled".into(),
+            auth: "none".into(),
+            api_key_env: None,
+            credential_command: None,
+            timeout_seconds: 10,
+        };
+        let before = "Establish the task entry's prerequisites before its dependent actions. \
+            Continue on the returned handle and inspect the resulting app destination carefully.";
+        let after = "Establish the task entry's prerequisites before its dependent actions. \
+            Installing a missing target app is an entry prerequisite rather than an in-app change. \
+            Continue on the returned handle and inspect the resulting app destination carefully.";
+        let out = translate_rows(
+            &cfg,
+            &[RowInput {
+                id: "h_long".into(),
+                before: before.into(),
+                after: after.into(),
+            }],
+        )
+        .await
+        .unwrap();
+        assert_eq!(out[0].id, "h_long");
+        assert_eq!(
+            out[0].before,
+            "先建立入口前提条件。在返回句柄上继续并检查结果。"
+        );
+        assert_eq!(
+            out[0].after,
+            "先建立入口前提条件。安装缺失应用属于入口前提条件。在返回句柄上继续并检查结果。"
+        );
+    }
+
+    #[test]
+    fn keeps_markdown_numbered_list_markers_and_abbreviations_intact() {
+        let text =
+            "1. Always check e.g. Settings first.\n  2. Verify the returned state carefully.\n";
+        let units = split_into_sentence_units(text);
+        assert_eq!(
+            units,
+            vec![
+                "1. Always check e.g. Settings first.\n",
+                "  2. Verify the returned state carefully.\n",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn preserves_leading_blank_lines_indentation_and_newline_only_changed_side() {
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(|Json(body): Json<Value>| async move {
+                let user_content = body["messages"][1]["content"].as_str().unwrap();
+                let req: Value = serde_json::from_str(user_content).unwrap();
+                let mut out_rows = Vec::new();
+                for row in req["rows"].as_array().unwrap() {
+                    let id = row["id"].as_str().unwrap();
+                    let b = row["before"].as_str().unwrap();
+                    let a = row["after"].as_str().unwrap();
+                    let b_zh = if b.is_empty() {
+                        ""
+                    } else if b.contains("Shared bullet") {
+                        "- 共享条目内容，用于验证缩进与空行保留。"
+                    } else {
+                        "首行说明。"
+                    };
+                    let a_zh = if a.is_empty() {
+                        ""
+                    } else {
+                        "新增说明行。"
+                    };
+                    out_rows.push(json!({"id": id, "before": b_zh, "after": a_zh}));
+                }
+                Json(json!({
+                    "choices": [{
+                        "message": {
+                            "content": serde_json::to_string(&json!({"rows": out_rows})).unwrap()
+                        }
+                    }]
+                }))
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let cfg = TranslateConfig {
+            base_url: format!("http://{addr}/v1"),
+            model: "test-model".into(),
+            api: "chat".into(),
+            thinking: "disabled".into(),
+            auth: "none".into(),
+            api_key_env: None,
+            credential_command: None,
+            timeout_seconds: 10,
+        };
+        let before = "First line.\n\n  - Shared bullet item with enough length to stay shared across both versions of the prompt.\n";
+        let after = "First line.\nInserted note line.\n\n  - Shared bullet item with enough length to stay shared across both versions of the prompt.\n";
+        let out = translate_rows(
+            &cfg,
+            &[RowInput {
+                id: "h_ws".into(),
+                before: before.into(),
+                after: after.into(),
+            }],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            out[0].before,
+            "首行说明。\n\n  - 共享条目内容，用于验证缩进与空行保留。\n"
+        );
+        assert_eq!(
+            out[0].after,
+            "首行说明。\n新增说明行。\n\n  - 共享条目内容，用于验证缩进与空行保留。\n"
+        );
     }
 }
