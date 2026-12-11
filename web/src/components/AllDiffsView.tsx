@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import type {
   DiffHunk,
   ExperimentDetail,
@@ -13,6 +13,7 @@ interface AllDiffsViewProps {
   experiments: ExperimentSummary[];
   detailsByExpId: Record<string, ExperimentDetail>;
   loadingExpIds: Set<string>;
+  selectionResetKey?: number;
   queuedReviewIds: Set<string>;
   capabilities: HostCapabilities;
   isWide: boolean;
@@ -45,6 +46,7 @@ export function AllDiffsView({
   experiments,
   detailsByExpId,
   loadingExpIds,
+  selectionResetKey,
   queuedReviewIds,
   capabilities,
   isWide,
@@ -63,6 +65,10 @@ export function AllDiffsView({
 }: AllDiffsViewProps) {
   const [selectedCandByExp, setSelectedCandByExp] = useState<Record<string, string>>({});
   const [secondaryExpanded, setSecondaryExpanded] = useState(false);
+
+  useEffect(() => {
+    setSelectedCandByExp({});
+  }, [selectionResetKey]);
 
   const loadedWithDiffs: Array<{ summary: ExperimentSummary; detail: ExperimentDetail }> = [];
   for (const summary of experiments) {
@@ -97,7 +103,11 @@ export function AllDiffsView({
       (adoptedId && detail.diffs.some((d) => d.candidate_id === adoptedId)
         ? adoptedId
         : detail.diffs[detail.diffs.length - 1]?.candidate_id) ?? null;
-    const selectedCand = selectedCandByExp[summary.id] ?? defaultCand;
+    const overrideCand = selectedCandByExp[summary.id];
+    const selectedCand =
+      overrideCand && detail.diffs.some((d) => d.candidate_id === overrideCand)
+        ? overrideCand
+        : defaultCand;
 
     return (
       <section
@@ -163,7 +173,15 @@ export function AllDiffsView({
           onSelectCandidate={(candId) =>
             setSelectedCandByExp((prev) => ({ ...prev, [summary.id]: candId }))
           }
-          onAdoptCandidate={(candId) => onAdoptCandidate(summary.id, candId)}
+          onAdoptCandidate={(candId) => {
+            setSelectedCandByExp((prev) => {
+              if (!(summary.id in prev)) return prev;
+              const next = { ...prev };
+              delete next[summary.id];
+              return next;
+            });
+            onAdoptCandidate(summary.id, candId);
+          }}
           reviews={detail.reviews}
           queuedReviewIds={queuedReviewIds}
           capabilities={capabilities}
