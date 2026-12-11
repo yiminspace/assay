@@ -1,5 +1,3 @@
-use std::sync::Mutex;
-
 use assay_core::{
     AdoptionStatus, AssayConfig, AssayError, Result, ReviewComment, ReviewIntent, new_id, now_iso,
 };
@@ -16,16 +14,11 @@ static MCP_APP_HTML: &str = include_str!("../../../web/dist-mcp/index.html");
 pub struct McpServer {
     store: AssayStore,
     config: AssayConfig,
-    last_conversation_id: Mutex<Option<String>>,
 }
 
 impl McpServer {
     pub fn new(store: AssayStore, config: AssayConfig) -> Self {
-        Self {
-            store,
-            config,
-            last_conversation_id: Mutex::new(None),
-        }
+        Self { store, config }
     }
 
     pub async fn run_stdio(&self) -> Result<()> {
@@ -385,10 +378,6 @@ impl McpServer {
             .unwrap_or("diff")
             .to_string();
 
-        if let Ok(mut guard) = self.last_conversation_id.lock() {
-            *guard = conv_id.clone();
-        }
-
         if let (Some(c), Some(e)) = (conv_id.as_deref(), exp_id.as_deref()) {
             let _ = self.store.pin_experiment_to_conversation(c, e);
         }
@@ -439,18 +428,12 @@ impl McpServer {
     }
 
     async fn tool_get_state(&self, args: &Value) -> Result<Value> {
-        let explicit_conv_id = args
+        let conv_id = args
             .get("conversation_id")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToString::to_string);
-        let conv_id = explicit_conv_id.or_else(|| {
-            self.last_conversation_id
-                .lock()
-                .ok()
-                .and_then(|guard| guard.clone())
-        });
         let exp_id = args
             .get("experiment_id")
             .and_then(Value::as_str)
@@ -819,5 +802,114 @@ mod tests {
             .unwrap();
         assert!(handoff.contains("[Assay 评论]"));
         assert!(handoff.contains("这里语气可以再明确一点"));
+    }
+
+    #[tokio::test]
+    async fn mcp_get_state_without_conversation_id_does_not_bleed_across_conversations() {
+        let dir = tempdir().unwrap();
+        let store = AssayStore::open(dir.path().join("assay.db")).unwrap();
+
+        let make_exp = |title: &str, conv: &str| {
+            let id = new_id("exp");
+            store
+                .insert_experiment(&Experiment {
+                    id: id.clone(),
+                    title: title.into(),
+                    conversation_id: Some(conv.into()),
+                    labels: BTreeMap::new(),
+                    source: json!({"kind": "file"}),
+                    baseline: CanonicalRequest {
+                        api_kind: ApiKind::Responses,
+                        model: "gpt-test".into(),
+                        body: json!({"model": "gpt-test", "instructions": "Base", "input": []}),
+                        headers: BTreeMap::new(),
+                        source_ref: None,
+                        source_kind: Some("file".into()),
+                    },
+                    created_at: now_iso(),
+                    updated_at: now_iso(),
+                })
+                .unwrap();
+            id
+        };
+
+        let exp_alpha = make_exp("Alpha conversation experiment", "conv_alpha");
+        let exp_beta = make_exp("Beta conversation experiment", "conv_beta");
+
+        let mcp = McpServer::new(store, AssayConfig::default());
+
+        // Conversation beta opens Assay on the shared MCP process
+        let open_beta = mcp
+            .handle_request(&json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": {
+                    "name": "open_assay",
+                    "arguments": { "experiment_id": exp_beta, "conversation_id": "conv_beta" }
+                }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(
+            open_beta["result"]["structuredContent"]["conversation_id"],
+            "conv_beta"
+        );
+        assert_eq!(
+            open_beta["result"]["structuredContent"]["experiments"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // An unscoped assay_get_state call from another pane must NOT inherit conv_beta
+        let unscoped = mcp
+            .handle_request(&json!({
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "tools/call",
+                "params": {
+                    "name": "assay_get_state",
+                    "arguments": {}
+                }
+            }))
+            .await
+            .unwrap();
+        assert!(
+            unscoped["result"]["structuredContent"]["conversation_id"].is_null(),
+            "unscoped assay_get_state must not inherit another chat's conversation_id"
+        );
+        let all_ids: Vec<&str> = unscoped["result"]["structuredContent"]["experiments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|e| e["id"].as_str())
+            .collect();
+        assert!(all_ids.contains(&exp_alpha.as_str()));
+        assert!(all_ids.contains(&exp_beta.as_str()));
+
+        // Explicit conversation_id scoping still returns only conv_alpha
+        let scoped_alpha = mcp
+            .handle_request(&json!({
+                "jsonrpc": "2.0",
+                "id": 12,
+                "method": "tools/call",
+                "params": {
+                    "name": "assay_get_state",
+                    "arguments": { "conversation_id": "conv_alpha" }
+                }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(
+            scoped_alpha["result"]["structuredContent"]["conversation_id"],
+            "conv_alpha"
+        );
+        let alpha_exps = scoped_alpha["result"]["structuredContent"]["experiments"]
+            .as_array()
+            .unwrap();
+        assert_eq!(alpha_exps.len(), 1);
+        assert_eq!(alpha_exps[0]["id"], exp_alpha);
     }
 }

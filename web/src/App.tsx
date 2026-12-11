@@ -150,7 +150,12 @@ export default function App() {
   const applyPayload = useCallback(
     (
       payload: InitialStatePayload,
-      opts?: { forceViewAll?: boolean; historyMode?: "replace" | "push"; syncConversation?: boolean },
+      opts?: {
+        forceViewAll?: boolean;
+        historyMode?: "replace" | "push";
+        syncConversation?: boolean;
+        preferredCandId?: string | null;
+      },
     ) => {
       setLoading(false);
       const nextConvId =
@@ -176,7 +181,13 @@ export default function App() {
         nextExps[0]?.id ??
         null;
       const nextDetail = payload.detail ?? null;
-      const resolvedCand = resolveCandidateId(nextDetail, activeCandRef.current);
+      const preferredCand =
+        opts?.preferredCandId !== undefined
+          ? opts.preferredCandId
+          : !transport.capabilities.isMcpApp
+            ? activeCandRef.current
+            : null;
+      const resolvedCand = resolveCandidateId(nextDetail, preferredCand);
       const urlCand = (nextDetail?.diffs.length ?? 0) > 1 ? resolvedCand : null;
       const hasExplicitBrowserExp =
         !transport.capabilities.isMcpApp &&
@@ -219,8 +230,22 @@ export default function App() {
         const fresh = await transport.getExperiment(expId);
         setDetailsByExpId((prev) => ({ ...prev, [expId]: fresh }));
         if (activeExpRef.current === expId) {
+          const prevAdopted = detailRef.current?.adopted_candidate_id ?? null;
+          const nextAdopted = fresh.adopted_candidate_id ?? null;
+          const currentCand = activeCandRef.current;
+          const currentStillExists = Boolean(
+            currentCand && fresh.diffs.some((d) => d.candidate_id === currentCand),
+          );
+          const shouldFollowAdopted =
+            !currentStillExists ||
+            (nextAdopted !== null && nextAdopted !== prevAdopted && currentCand === prevAdopted);
           detailRef.current = fresh;
           setDetail(fresh);
+          if (shouldFollowAdopted) {
+            const resolvedCand = resolveCandidateId(fresh, null);
+            activeCandRef.current = resolvedCand;
+            setActiveCandId(resolvedCand);
+          }
         }
       } catch {
         // Ignore transient refresh failure
@@ -340,7 +365,7 @@ export default function App() {
           .getState(urlConvId, urlExpId)
           .then((payload) => {
             payload.tab = urlTab;
-            applyPayload(payload);
+            applyPayload(payload, { preferredCandId: urlCandId });
           })
           .catch(() => showToast("加载实验失败"));
         return;
@@ -420,7 +445,11 @@ export default function App() {
       const next = await transport.getExperiment(expId);
       setDetailsByExpId((prev) => ({ ...prev, [expId]: next }));
       if (reqSeq === expReqSeqRef.current && activeExpRef.current === expId) {
-        const resolvedCand = resolveCandidateId(next, preferredCandId ?? activeCandRef.current);
+        const userPickedDuringFetch = activeCandRef.current !== cachedCand;
+        const desiredCand = userPickedDuringFetch
+          ? activeCandRef.current
+          : (preferredCandId ?? null);
+        const resolvedCand = resolveCandidateId(next, desiredCand);
         const urlCand = next.diffs.length > 1 ? resolvedCand : null;
         activeCandRef.current = resolvedCand;
         detailRef.current = next;
@@ -458,6 +487,18 @@ export default function App() {
         if (activeExpRef.current === expId) {
           detailRef.current = res.detail;
           setDetail(res.detail);
+          if (opts.adopted_candidate_id) {
+            const resolvedCand = resolveCandidateId(
+              res.detail,
+              res.detail.adopted_candidate_id ?? opts.adopted_candidate_id,
+            );
+            activeCandRef.current = resolvedCand;
+            setActiveCandId(resolvedCand);
+            if (!viewAllDiffsRef.current) {
+              const urlCand = res.detail.diffs.length > 1 ? resolvedCand : null;
+              syncBrowserUrl(expId, tabRef.current, urlCand, "replace");
+            }
+          }
         }
       }
       if (opts.status === "discarded") {
@@ -502,6 +543,7 @@ export default function App() {
         forceViewAll: true,
         historyMode: "push",
         syncConversation: true,
+        preferredCandId: null,
       });
     } catch {
       showToast("加载该会话改动失败");

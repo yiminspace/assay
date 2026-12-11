@@ -207,3 +207,236 @@ def test_mcp_app_bridge_send_message_and_model_context() -> None:
         finally:
             mcp_proc.terminate()
             mcp_proc.wait(timeout=5)
+
+
+def test_mcp_app_bridge_no_cross_conversation_bleed_and_defaults_to_adopted_candidate() -> None:
+    assert MCP_HTML.is_file(), f"missing {MCP_HTML}; run `cd web && npm run build:all`"
+    assert BIN.is_file(), f"missing {BIN}; run `cargo build -p assay-cli`"
+
+    with tempfile.TemporaryDirectory(prefix="assay-mcp-iso-") as tmp:
+        data_dir = pathlib.Path(tmp)
+        env = {**os.environ, "ASSAY_DATA_DIR": str(data_dir)}
+
+        # Seed two isolated conversations: conv_alpha (1 experiment with v1) and conv_beta (1 experiment)
+        p_alpha = subprocess.run(
+            [
+                str(BIN),
+                "--config",
+                str(data_dir / "empty-config.toml"),
+                "--data-dir",
+                str(data_dir),
+                "import",
+                str(ROOT / "tests/fixtures/synthetic_responses.json"),
+                "--title",
+                "Alpha prompt tweak",
+                "--conversation-id",
+                "conv_alpha",
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+            env=env,
+        )
+        exp_alpha = json.loads(p_alpha.stdout)["id"]
+
+        v1_file = data_dir / "v1.txt"
+        v1_file.write_text("Alpha system instructions v1.\n- Check guard first.", encoding="utf-8")
+        c1 = subprocess.run(
+            [
+                str(BIN),
+                "--config",
+                str(data_dir / "empty-config.toml"),
+                "--data-dir",
+                str(data_dir),
+                "candidate",
+                "create",
+                exp_alpha,
+                "--label",
+                "v1 · initial guard",
+                "--instructions-file",
+                str(v1_file),
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+            env=env,
+        )
+        cand1 = json.loads(c1.stdout)["candidate"]["id"]
+
+        p_beta = subprocess.run(
+            [
+                str(BIN),
+                "--config",
+                str(data_dir / "empty-config.toml"),
+                "--data-dir",
+                str(data_dir),
+                "import",
+                str(ROOT / "tests/fixtures/synthetic_chat.json"),
+                "--title",
+                "Beta unrelated ticket",
+                "--conversation-id",
+                "conv_beta",
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+            env=env,
+        )
+        exp_beta = json.loads(p_beta.stdout)["id"]
+
+        mcp_proc = subprocess.Popen(
+            [
+                str(BIN),
+                "--config",
+                str(data_dir / "empty-config.toml"),
+                "--data-dir",
+                str(data_dir),
+                "mcp",
+            ],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+
+        def call_rust_mcp(method: str, params: dict) -> dict:
+            req = {"jsonrpc": "2.0", "id": 101, "method": method, "params": params}
+            assert mcp_proc.stdin and mcp_proc.stdout
+            mcp_proc.stdin.write(json.dumps(req) + "\n")
+            mcp_proc.stdin.flush()
+            return json.loads(mcp_proc.stdout.readline())
+
+        try:
+            call_rust_mcp("initialize", {})
+
+            # Another concurrent conversation calls open_assay on the SAME shared MCP process
+            call_rust_mcp(
+                "tools/call",
+                {
+                    "name": "open_assay",
+                    "arguments": {"experiment_id": exp_beta, "conversation_id": "conv_beta"},
+                },
+            )
+
+            with sync_playwright() as p:
+                browser = p.chromium.launch()
+                page = browser.new_page(viewport={"width": 410, "height": 844})
+
+                def py_call_server_tool(name: str, arguments: dict) -> dict:
+                    resp = call_rust_mcp("tools/call", {"name": name, "arguments": arguments})
+                    return resp["result"]
+
+                page.expose_function("pyCallServerTool", py_call_server_tool)
+                app_html = MCP_HTML.read_text(encoding="utf-8")
+                host_doc = """<!doctype html>
+<html>
+<body style="margin:0;padding:0;width:100vw;height:100vh;overflow:hidden;">
+  <iframe id="app" style="width:100%;height:100%;border:0;"></iframe>
+  <script>
+    const frame = document.getElementById('app');
+    window.pushToolResult = (res) => {
+      frame.contentWindow.postMessage({
+        jsonrpc: '2.0',
+        method: 'ui/notifications/tool-result',
+        params: res
+      }, '*');
+    };
+
+    window.addEventListener('message', async (ev) => {
+      const msg = ev.data;
+      if (!msg || msg.jsonrpc !== '2.0') return;
+      if (msg.method === 'ui/initialize') {
+        frame.contentWindow.postMessage({
+          jsonrpc: '2.0',
+          id: msg.id,
+          result: {
+            protocolVersion: msg.params?.protocolVersion || '2026-01-26',
+            hostInfo: { name: 'test-host', version: '1.0.0' },
+            hostCapabilities: { serverTools: {}, updateModelContext: {}, openLinks: {} },
+            hostContext: { theme: 'dark', platform: 'web', displayMode: 'inline' }
+          }
+        }, '*');
+        return;
+      }
+      if (msg.method === 'tools/call') {
+        const res = await window.pyCallServerTool(msg.params.name, msg.params.arguments || {});
+        frame.contentWindow.postMessage({ jsonrpc: '2.0', id: msg.id, result: res }, '*');
+      }
+    });
+  </script>
+</body>
+</html>"""
+
+                page.set_content(host_doc)
+                page.evaluate("html => { document.getElementById('app').srcdoc = html; }", app_html)
+                app_frame = page.frame_locator("#app")
+
+                # 1. No tool-result pushed -> 250ms fallback calls assay_get_state({}).
+                # Must NOT hijack to conv_beta alone; global switcher must list both conversations.
+                app_frame.locator('[data-testid="exp-switcher-btn"]').wait_for(timeout=10000)
+                app_frame.locator('[data-testid="exp-switcher-btn"]').click()
+                menu_text = app_frame.locator('[data-testid="exp-switcher-menu"]').inner_text()
+                assert "Alpha prompt tweak" in menu_text
+                assert "Beta unrelated ticket" in menu_text
+                app_frame.locator('[data-testid="exp-switcher-btn"]').click()
+
+                # 2. Now open_assay pushes conv_alpha with v1 adopted -> v1 is active
+                open_v1 = call_rust_mcp(
+                    "tools/call",
+                    {
+                        "name": "open_assay",
+                        "arguments": {"experiment_id": exp_alpha, "conversation_id": "conv_alpha"},
+                    },
+                )["result"]
+                page.evaluate("res => window.pushToolResult(res)", open_v1)
+                app_frame.locator('[data-testid="diff-adopted-badge"]').wait_for(timeout=5000)
+                assert "v1 · initial guard" in app_frame.locator(".as-cand-title").inner_text()
+
+                # 3. Create v2 (becomes new adopted_candidate_id) and push updated open_assay payload
+                v2_file = data_dir / "v2.txt"
+                v2_file.write_text(
+                    "Alpha system instructions v2.\n- Check guard first.\n- Handle fallback cleanly.",
+                    encoding="utf-8",
+                )
+                c2 = subprocess.run(
+                    [
+                        str(BIN),
+                        "--config",
+                        str(data_dir / "empty-config.toml"),
+                        "--data-dir",
+                        str(data_dir),
+                        "candidate",
+                        "create",
+                        exp_alpha,
+                        "--label",
+                        "v2 · refined fallback",
+                        "--parent",
+                        cand1,
+                        "--instructions-file",
+                        str(v2_file),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                    env=env,
+                )
+                assert json.loads(c2.stdout)["candidate"]["id"] != cand1
+
+                open_v2 = call_rust_mcp(
+                    "tools/call",
+                    {
+                        "name": "open_assay",
+                        "arguments": {"experiment_id": exp_alpha, "conversation_id": "conv_alpha"},
+                    },
+                )["result"]
+                page.evaluate("res => window.pushToolResult(res)", open_v2)
+
+                # Must advance automatically from v1 to the newly adopted v2!
+                app_frame.locator('[data-testid="cand-tab-1"][aria-selected="true"]').wait_for(timeout=5000)
+                assert "v2 · refined fallback" in app_frame.locator(".as-cand-title").inner_text()
+                app_frame.locator('[data-testid="diff-adopted-badge"]').wait_for(timeout=5000)
+
+                browser.close()
+        finally:
+            mcp_proc.terminate()
+            mcp_proc.wait(timeout=5)
