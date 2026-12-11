@@ -196,6 +196,15 @@ enum CandidateSub {
     Create(Box<CandidateCreateCmd>),
     /// List candidates of an experiment
     List { experiment_id: String },
+    /// Mark a candidate as the adopted (promotable) revision for an experiment
+    Adopt {
+        experiment_id: String,
+        candidate: String,
+    },
+    /// Mark an experiment as discarded (hides from promotable diff view without deleting history)
+    Discard { experiment_id: String },
+    /// Restore a discarded experiment back to active promotable status
+    Restore { experiment_id: String },
 }
 
 #[derive(Debug, Args)]
@@ -203,6 +212,9 @@ struct CandidateCreateCmd {
     experiment_id: String,
     #[arg(long)]
     label: String,
+    /// Optional repository-relative file path this candidate is intended to land in
+    #[arg(long)]
+    target_file: Option<String>,
     #[arg(long)]
     parent: Option<String>,
     #[arg(long)]
@@ -240,6 +252,15 @@ struct ScenarioCreateCmd {
     label: String,
     #[arg(long)]
     input_text: Option<String>,
+    /// Scenario-only JSON body overrides (DOT.PATH=JSON_OR_STRING, repeatable; never shown in candidate diff)
+    #[arg(long = "body-set")]
+    body_set: Vec<String>,
+    /// Scenario-only JSON body deletions (DOT.PATH, repeatable; never shown in candidate diff)
+    #[arg(long = "body-del")]
+    body_del: Vec<String>,
+    /// Scenario-only runtime instructions substring replacement (OLD=>NEW, repeatable; never shown in candidate diff)
+    #[arg(long = "instructions-replace")]
+    instructions_replace: Vec<String>,
     #[arg(long = "assert-tool-called")]
     assert_tool_called: Vec<String>,
     #[arg(long = "assert-tool-not-called")]
@@ -541,6 +562,7 @@ async fn handle_replay(
     let (cand_id, cand_label) = if has_patch {
         let cid = new_id("cand");
         let mut persisted_patch = patch.clone();
+        persisted_patch.kind = assay_core::CandidateKind::Replay;
         persisted_patch
             .headers
             .retain(|k, _| !assay_core::is_sensitive_header_name(k));
@@ -665,6 +687,11 @@ async fn handle_candidate(
                 &[],
                 &[],
             )?;
+            patch.kind = assay_core::CandidateKind::Change;
+            patch.target_file = c
+                .target_file
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
             patch.hunk_notes = parse_kv_pairs(&c.hunk_notes)?;
             let rationale = if let Some(path) = c.rationale_file {
                 fs::read_to_string(path)?
@@ -715,6 +742,57 @@ async fn handle_candidate(
             println!("{}", serde_json::to_string_pretty(&list)?);
             Ok(())
         }
+        CandidateSub::Adopt {
+            experiment_id,
+            candidate,
+        } => {
+            let (status, adopted) = store.set_experiment_adoption(
+                &experiment_id,
+                Some(assay_core::AdoptionStatus::Active),
+                Some(Some(candidate)),
+            )?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "experiment_id": experiment_id,
+                    "adoption_status": status,
+                    "adopted_candidate_id": adopted
+                }))?
+            );
+            Ok(())
+        }
+        CandidateSub::Discard { experiment_id } => {
+            let (status, adopted) = store.set_experiment_adoption(
+                &experiment_id,
+                Some(assay_core::AdoptionStatus::Discarded),
+                None,
+            )?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "experiment_id": experiment_id,
+                    "adoption_status": status,
+                    "adopted_candidate_id": adopted
+                }))?
+            );
+            Ok(())
+        }
+        CandidateSub::Restore { experiment_id } => {
+            let (status, adopted) = store.set_experiment_adoption(
+                &experiment_id,
+                Some(assay_core::AdoptionStatus::Active),
+                None,
+            )?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "experiment_id": experiment_id,
+                    "adoption_status": status,
+                    "adopted_candidate_id": adopted
+                }))?
+            );
+            Ok(())
+        }
     }
 }
 
@@ -741,6 +819,9 @@ fn handle_scenario(cmd: ScenarioSub, store: &AssayStore) -> Result<()> {
                 label: c.label,
                 input_patch: CandidatePatch {
                     input_text: c.input_text,
+                    body_set: parse_kv_json_pairs(&c.body_set)?,
+                    body_del: c.body_del,
+                    instructions_replace: parse_replace_pairs(&c.instructions_replace)?,
                     ..Default::default()
                 },
                 assertions,
@@ -786,6 +867,15 @@ async fn handle_run(cmd: RunCmd, config: &AssayConfig, store: &AssayStore) -> Re
         if scn.input_patch.input_text.is_some() {
             combined_patch.input_text = scn.input_patch.input_text.clone();
         }
+        for (k, v) in &scn.input_patch.body_set {
+            combined_patch.body_set.insert(k.clone(), v.clone());
+        }
+        combined_patch
+            .body_del
+            .extend(scn.input_patch.body_del.iter().cloned());
+        combined_patch
+            .instructions_replace
+            .extend(scn.input_patch.instructions_replace.iter().cloned());
         assertions = scn.assertions.clone();
     }
 
@@ -1140,6 +1230,7 @@ fn build_patch_from_flags(
         headers: parse_kv_pairs(headers)?,
         metadata: parse_kv_json_pairs(metadata)?,
         hunk_notes: BTreeMap::new(),
+        ..Default::default()
     })
 }
 
@@ -1167,4 +1258,22 @@ fn parse_kv_json_pairs(pairs: &[String]) -> Result<BTreeMap<String, Value>> {
         map.insert(k.trim().to_string(), parse_cli_value(v));
     }
     Ok(map)
+}
+
+fn parse_replace_pairs(pairs: &[String]) -> Result<Vec<(String, String)>> {
+    let mut out = Vec::with_capacity(pairs.len());
+    for item in pairs {
+        let Some((from, to)) = item.split_once("=>") else {
+            return Err(AssayError::Validation(format!(
+                "expected OLD=>NEW for --instructions-replace, got '{item}'"
+            )));
+        };
+        if from.is_empty() {
+            return Err(AssayError::Validation(
+                "--instructions-replace OLD pattern cannot be empty".to_string(),
+            ));
+        }
+        out.push((from.to_string(), to.to_string()));
+    }
+    Ok(out)
 }

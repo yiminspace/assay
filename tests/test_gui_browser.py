@@ -670,3 +670,120 @@ def test_browser_parent_candidate_shows_incremental_diff_and_base_badge() -> Non
         assert page.locator('[data-testid^="hunk-hunk_"]').count() == 1
         assert "Extra child-only rule." in page.locator('[data-testid="hunk-hunk_1"]').inner_text()
         browser.close()
+
+
+def test_browser_aggregated_conversation_diffs_and_run_jump() -> None:
+    def add_replay_to_exp2(data_dir: pathlib.Path, _exp1: str, exp2: str, _cand1: str) -> None:
+        inst_file = data_dir / "replay_inst.txt"
+        inst_file.write_text("You are a billing escalation assistant.\n- Escalate refund > $50.", encoding="utf-8")
+        subprocess.run(
+            [
+                str(BIN),
+                "--config",
+                str(data_dir / "empty-config.toml"),
+                "--data-dir",
+                str(data_dir),
+                "candidate",
+                "create",
+                exp2,
+                "--label",
+                "replay",
+                "--instructions-file",
+                str(inst_file),
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+
+    with running_assay_gui(on_seed=add_replay_to_exp2) as (base_url, exp1, exp2, _cand1, _extra), sync_playwright() as p:
+        browser = p.chromium.launch()
+        page = browser.new_page(viewport={"width": 410, "height": 844})
+        page.goto(f"{base_url}/?conversation_id=conv_demo_1", wait_until="domcontentloaded")
+        page.wait_for_selector('[data-testid="all-diffs-view"]')
+        page.wait_for_selector(f'[data-testid="agg-exp-{exp1}"]')
+
+        # Switcher shows 全部改动 and no horizontal overflow at 410px
+        assert "全部改动" in page.locator('[data-testid="exp-switcher-btn"]').inner_text()
+        overflow = page.evaluate("() => document.documentElement.scrollWidth - window.innerWidth")
+        assert overflow <= 1, f"horizontal overflow in aggregated diff view: {overflow}px"
+
+        # Ad-hoc replay experiment is tucked into collapsible group until expanded
+        toggle = page.locator('[data-testid="agg-replays-toggle"]')
+        toggle.wait_for()
+        assert page.locator(f'[data-testid="agg-exp-{exp2}"]').count() == 0
+        toggle.click()
+        page.wait_for_selector(f'[data-testid="agg-exp-{exp2}"]')
+
+        # Clicking the per-experiment run summary pill jumps directly to that experiment's Runs view
+        page.click(f'[data-testid="agg-runs-jump-{exp1}"]')
+        page.wait_for_selector('[data-testid="tab-runs"][aria-selected="true"]')
+        page.wait_for_selector('[data-testid="run-detail-view"]')
+        assert f"experiment={exp1}" in page.url
+
+        browser.close()
+
+
+def test_browser_candidate_tree_adopt_and_discard_in_switcher() -> None:
+    def seed_branching_candidates(data_dir: pathlib.Path, exp1: str, _exp2: str, cand1: str) -> str:
+        conn = sqlite3.connect(data_dir / "assay.db")
+        row = conn.execute("SELECT patch_json FROM candidates WHERE id = ?", (cand1,)).fetchone()
+        conn.close()
+        parent_inst = json.loads(row[0])["instructions"]
+        inst_file = data_dir / "v2.txt"
+        inst_file.write_text(f"{parent_inst}\n- Extra v2 branch line.", encoding="utf-8")
+        c2 = subprocess.run(
+            [
+                str(BIN),
+                "--config",
+                str(data_dir / "empty-config.toml"),
+                "--data-dir",
+                str(data_dir),
+                "candidate",
+                "create",
+                exp1,
+                "--label",
+                "v2 · branched",
+                "--parent",
+                cand1,
+                "--target-file",
+                "prompts/security.md",
+                "--instructions-file",
+                str(inst_file),
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        return json.loads(c2.stdout)["candidate"]["id"]
+
+    with running_assay_gui(on_seed=seed_branching_candidates) as (base_url, exp1, _exp2, cand1, cand2), sync_playwright() as p:
+        browser = p.chromium.launch()
+        page = browser.new_page(viewport={"width": 410, "height": 844})
+        page.goto(f"{base_url}/?conversation_id=conv_demo_1", wait_until="domcontentloaded")
+        page.wait_for_selector('[data-testid="all-diffs-view"]')
+
+        # Default adopted candidate is latest (v2), showing target_file badge
+        page.wait_for_selector('[data-testid="diff-adopted-badge"]')
+        assert "prompts/security.md" in page.locator('[data-testid="diff-target-file"]').inner_text()
+
+        # Open switcher dropdown -> Candidate Tree displays parent/child nodes with v2 adopted
+        page.click('[data-testid="exp-switcher-btn"]')
+        page.wait_for_selector('[data-testid="exp-switcher-menu"]')
+        page.wait_for_selector(f'[data-testid="tree-node-{cand1}"]')
+        page.wait_for_selector(f'[data-testid="tree-node-{cand2}"]')
+        page.wait_for_selector(f'[data-testid="tree-adopted-{cand2}"]')
+
+        # Adopt v1 directly from the tree -> adopted badge switches to cand1
+        page.click(f'[data-testid="tree-adopt-{cand1}"]')
+        page.wait_for_selector(f'[data-testid="tree-adopted-{cand1}"]')
+
+        # Discard exp1 -> moves into collapsible secondary group; expanding reveals restore
+        page.click(f'[data-testid="tree-discard-{exp1}"]')
+        page.wait_for_selector('[data-testid="tree-secondary-toggle"]')
+        page.click('[data-testid="tree-secondary-toggle"]')
+        page.wait_for_selector(f'[data-testid="tree-restore-{exp1}"]')
+        page.click(f'[data-testid="tree-restore-{exp1}"]')
+        page.wait_for_selector(f'[data-testid="tree-discard-{exp1}"]')
+
+        browser.close()

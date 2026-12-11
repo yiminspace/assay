@@ -3,6 +3,7 @@ import {
   applyHostStyleVariables,
 } from "@modelcontextprotocol/ext-apps";
 import type {
+  AdoptionStatus,
   ExperimentDetail,
   ExperimentSummary,
   HostCapabilities,
@@ -10,6 +11,7 @@ import type {
   RunDetail,
   SaveReviewInput,
   SaveReviewResult,
+  SetAdoptionResult,
 } from "../types";
 
 export interface AssayTransport {
@@ -27,6 +29,12 @@ export interface AssayTransport {
   saveReview(input: SaveReviewInput): Promise<SaveReviewResult>;
   deleteReview(reviewId: string): Promise<ExperimentDetail | null>;
   unpinExperiment(conversationId: string, experimentId: string): Promise<ExperimentSummary[]>;
+  setAdoption(input: {
+    experiment_id: string;
+    status?: AdoptionStatus;
+    adopted_candidate_id?: string;
+    conversation_id?: string | null;
+  }): Promise<SetAdoptionResult>;
   sendMessageToChat(text: string): Promise<boolean>;
   updateChatContext(items: string[]): Promise<boolean>;
   openLink(url: string): Promise<void>;
@@ -163,6 +171,30 @@ class HttpTransport implements AssayTransport {
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const data = (await res.json()) as { experiments: ExperimentSummary[] };
     return data.experiments ?? [];
+  }
+
+  async setAdoption(input: {
+    experiment_id: string;
+    status?: AdoptionStatus;
+    adopted_candidate_id?: string;
+    conversation_id?: string | null;
+  }): Promise<SetAdoptionResult> {
+    const res = await fetch(
+      `/api/experiments/${encodeURIComponent(input.experiment_id)}/adoption`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          ...(input.status ? { status: input.status } : {}),
+          ...(input.adopted_candidate_id
+            ? { adopted_candidate_id: input.adopted_candidate_id }
+            : {}),
+          ...(input.conversation_id ? { conversation_id: input.conversation_id } : {}),
+        }),
+      },
+    );
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return (await res.json()) as SetAdoptionResult;
   }
 
   async sendMessageToChat(): Promise<boolean> {
@@ -336,6 +368,28 @@ class McpAppTransport implements AssayTransport {
     });
     const sc = res?.structuredContent as unknown as { experiments?: ExperimentSummary[] } | undefined;
     return sc?.experiments ?? [];
+  }
+
+  async setAdoption(input: {
+    experiment_id: string;
+    status?: AdoptionStatus;
+    adopted_candidate_id?: string;
+    conversation_id?: string | null;
+  }): Promise<SetAdoptionResult> {
+    const res = await this.app.callServerTool({
+      name: "assay_set_adoption",
+      arguments: {
+        experiment_id: input.experiment_id,
+        ...(input.status ? { status: input.status } : {}),
+        ...(input.adopted_candidate_id
+          ? { adopted_candidate_id: input.adopted_candidate_id }
+          : {}),
+        ...(input.conversation_id ? { conversation_id: input.conversation_id } : {}),
+      },
+    });
+    const sc = res?.structuredContent as unknown as SetAdoptionResult | undefined;
+    if (!sc) throw new Error("Failed to update adoption");
+    return sc;
   }
 
   async sendMessageToChat(text: string): Promise<boolean> {

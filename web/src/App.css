@@ -2253,3 +2253,453 @@ body,
 .as-turn-step-meta.is-fail {
   color: var(--red-fg);
 }
+
+/* Conversation-level aggregated diff view */
+.as-agg-list {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.as-agg-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-bottom: 14px;
+  border-bottom: 1px solid var(--as-border);
+}
+
+.as-agg-section:last-child {
+  border-bottom: 0;
+  padding-bottom: 0;
+}
+
+.as-agg-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.as-agg-title-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+  border: 0;
+  background: transparent;
+  padding: 2px 4px;
+  margin-left: -4px;
+  border-radius: var(--r-btn);
+  color: var(--fg);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+}
+
+.as-agg-title-btn:hover {
+  background: var(--hoverbg);
+}
+
+.as-agg-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.as-agg-replay-tag {
+  flex-shrink: 0;
+  font-size: 10.5px;
+  font-weight: 500;
+  padding: 1px 6px;
+  border-radius: var(--r-pill);
+  background: var(--bg1);
+  border: 1px solid var(--as-border);
+  color: var(--fg3);
+}
+
+.as-agg-runs-btn {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border: 1px solid var(--as-border);
+  background: var(--bg1);
+  color: var(--fg2);
+  border-radius: var(--r-pill);
+  padding: 2px 8px;
+  font-family: var(--as-mono);
+  font-size: 11px;
+  line-height: 1.4;
+  cursor: pointer;
+}
+
+.as-agg-runs-btn:hover {
+  background: var(--hoverbg);
+  border-color: color-mix(in srgb, var(--acc) 55%, var(--as-border));
+  color: var(--fg);
+}
+
+.as-agg-runs-btn.is-pass {
+  color: var(--ok);
+  border-color: color-mix(in srgb, var(--ok) 35%, var(--as-border));
+  background: color-mix(in srgb, var(--ok) 10%, var(--bg1));
+}
+
+.as-agg-runs-btn.is-fail {
+  color: var(--red-fg);
+  border-color: color-mix(in srgb, var(--red) 35%, var(--as-border));
+  background: color-mix(in srgb, var(--red) 10%, var(--bg1));
+}
+
+.as-agg-runs-arrow {
+  font-size: 11px;
+  opacity: 0.85;
+}
+
+.as-agg-replay-group {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.as-agg-replay-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  align-self: flex-start;
+  border: 1px solid var(--as-border);
+  background: var(--bg1);
+  color: var(--fg2);
+  border-radius: var(--r-btn);
+  padding: 4px 10px;
+  font: inherit;
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.as-agg-replay-toggle:hover {
+  background: var(--hoverbg);
+  color: var(--fg);
+}
+
+.as-agg-replay-toggle svg {
+  transition: transform 0.15s ease;
+  transform: rotate(-90deg);
+}
+
+.as-agg-replay-toggle.is-open svg {
+  transform: rotate(0deg);
+}
+
+.as-agg-replay-items {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.as-agg-loading {
+  font-size: 11.5px;
+  color: var(--fg3);
+  padding: 4px 2px;
+}
+
+.as-target-file {
+  font-family: var(--as-mono);
+  font-size: 11px;
+  color: var(--acc-text);
+  border-color: color-mix(in srgb, var(--acc) 35%, var(--as-border));
+  background: color-mix(in srgb, var(--acc) 10%, var(--bg1));
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.as-agg-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.as-agg-replay-tag.is-discarded {
+  color: var(--fg3);
+  text-decoration: line-through;
+}
+
+/* Candidate tree in switcher dropdown and sidebar */
+.as-tree-root {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.as-tree-section {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-top: 4px;
+  padding-top: 4px;
+  border-top: 1px solid var(--as-border);
+}
+
+.as-tree-section-label {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--fg3);
+  padding: 2px 8px 3px;
+  letter-spacing: 0.02em;
+}
+
+.as-tree-count-pill {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 0 6px;
+  border-radius: var(--r-pill);
+  color: var(--ok);
+  background: color-mix(in srgb, var(--ok) 14%, transparent);
+  flex-shrink: 0;
+}
+
+.as-tree-exp {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.as-tree-exp.is-secondary {
+  opacity: 0.84;
+}
+
+.as-tree-exp-row {
+  align-items: center;
+}
+
+.as-tree-exp-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.as-tree-exp-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+  padding-right: 4px;
+}
+
+.as-tree-tag {
+  flex-shrink: 0;
+  font-size: 10px;
+  font-weight: 500;
+  padding: 0 5px;
+  border-radius: var(--r-pill);
+  border: 1px solid var(--as-border);
+  background: var(--bg1);
+  color: var(--fg3);
+}
+
+.as-tree-tag.is-discarded {
+  color: var(--fg3);
+  text-decoration: line-through;
+}
+
+.as-tree-action-btn {
+  flex-shrink: 0;
+  border: 1px solid var(--as-border);
+  background: transparent;
+  color: var(--fg3);
+  border-radius: var(--r-btn);
+  padding: 1px 6px;
+  font: inherit;
+  font-size: 10.5px;
+  line-height: 1.5;
+  cursor: pointer;
+}
+
+.as-tree-action-btn:hover {
+  background: var(--hoverbg);
+  color: var(--fg);
+}
+
+.as-tree-action-btn.is-restore {
+  color: var(--acc-text);
+  border-color: color-mix(in srgb, var(--acc) 40%, var(--as-border));
+}
+
+.as-tree-nodes {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding: 0 6px 4px 18px;
+}
+
+.as-tree-root.is-sidebar .as-tree-nodes {
+  padding-left: 10px;
+}
+
+.as-tree-node-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  border-radius: var(--r-btn);
+  padding-right: 4px;
+}
+
+.as-tree-node-row:hover {
+  background: var(--hoverbg);
+}
+
+.as-tree-node-row.is-selected {
+  background: color-mix(in srgb, var(--acc) 12%, transparent);
+}
+
+.as-tree-node-btn {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  border: 0;
+  background: transparent;
+  color: var(--fg2);
+  padding: 3px 4px;
+  font: inherit;
+  font-size: 11.5px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.as-tree-node-row.is-adopted .as-tree-node-btn,
+.as-tree-node-row.is-selected .as-tree-node-btn {
+  color: var(--fg);
+}
+
+.as-tree-branch {
+  font-family: var(--as-mono);
+  font-size: 11px;
+  color: var(--fg3);
+  white-space: pre;
+  flex-shrink: 0;
+}
+
+.as-tree-dot {
+  font-size: 9px;
+  color: var(--fg3);
+  flex-shrink: 0;
+}
+
+.as-tree-dot.is-adopted {
+  color: var(--ok);
+}
+
+.as-tree-node-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 1;
+  min-width: 0;
+}
+
+.as-tree-node-stat {
+  font-family: var(--as-mono);
+  font-size: 10.5px;
+  color: var(--fg3);
+  flex-shrink: 0;
+}
+
+.as-tree-node-stat.is-pass {
+  color: var(--ok);
+}
+
+.as-tree-node-stat.is-fail {
+  color: var(--red-fg);
+}
+
+.as-tree-adopted-pill {
+  flex-shrink: 0;
+  font-size: 10px;
+  font-weight: 600;
+  padding: 0 5px;
+  border-radius: var(--r-pill);
+  color: var(--ok);
+  border: 1px solid color-mix(in srgb, var(--ok) 38%, var(--as-border));
+  background: color-mix(in srgb, var(--ok) 12%, transparent);
+}
+
+.as-tree-adopt-btn {
+  flex-shrink: 0;
+  border: 1px solid var(--as-border);
+  background: var(--bg1);
+  color: var(--fg2);
+  border-radius: var(--r-pill);
+  padding: 0 6px;
+  font: inherit;
+  font-size: 10px;
+  line-height: 1.6;
+  cursor: pointer;
+}
+
+.as-tree-adopt-btn:hover {
+  border-color: color-mix(in srgb, var(--ok) 45%, var(--as-border));
+  color: var(--ok);
+}
+
+.as-tree-secondary-toggle {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  border: 0;
+  background: transparent;
+  color: var(--fg3);
+  padding: 4px 8px;
+  font: inherit;
+  font-size: 11px;
+  text-align: left;
+  cursor: pointer;
+  border-radius: var(--r-btn);
+}
+
+.as-tree-secondary-toggle:hover {
+  background: var(--hoverbg);
+  color: var(--fg);
+}
+
+.as-tree-secondary-toggle svg {
+  transition: transform 0.15s ease;
+  transform: rotate(-90deg);
+}
+
+.as-tree-secondary-toggle.is-open svg {
+  transform: rotate(0deg);
+}
+
+.as-chip-adopted-dot {
+  color: var(--ok);
+  font-size: 9px;
+}
+
+.as-adopted-badge {
+  color: var(--ok);
+  border-color: color-mix(in srgb, var(--ok) 40%, var(--as-border));
+  background: color-mix(in srgb, var(--ok) 12%, var(--bg1));
+  font-weight: 600;
+}
+
+.as-adopt-btn {
+  color: var(--fg2);
+  cursor: pointer;
+}
+
+.as-adopt-btn:hover {
+  color: var(--ok);
+  border-color: color-mix(in srgb, var(--ok) 45%, var(--as-border));
+}

@@ -32,10 +32,30 @@ pub struct CanonicalRequest {
     pub source_kind: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CandidateKind {
+    #[default]
+    Change,
+    Replay,
+}
+
+impl CandidateKind {
+    fn is_default(kind: &Self) -> bool {
+        *kind == Self::Change
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CandidatePatch {
+    #[serde(default, skip_serializing_if = "CandidateKind::is_default")]
+    pub kind: CandidateKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_file: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instructions: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub instructions_replace: Vec<(String, String)>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub body_set: BTreeMap<String, Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -65,6 +85,32 @@ pub struct Experiment {
     pub updated_at: String,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AdoptionStatus {
+    #[default]
+    Active,
+    Discarded,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CandidateTreeNode {
+    pub id: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<String>,
+    #[serde(default)]
+    pub kind: CandidateKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_file: Option<String>,
+    #[serde(default)]
+    pub run_count: usize,
+    #[serde(default)]
+    pub passed_count: usize,
+    #[serde(default)]
+    pub failed_count: usize,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExperimentSummary {
     pub id: String,
@@ -75,6 +121,12 @@ pub struct ExperimentSummary {
     pub labels: BTreeMap<String, String>,
     pub candidate_count: usize,
     pub run_count: usize,
+    #[serde(default)]
+    pub adoption_status: AdoptionStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adopted_candidate_id: Option<String>,
+    #[serde(default)]
+    pub candidates: Vec<CandidateTreeNode>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -277,6 +329,10 @@ pub struct DiffHunk {
 pub struct CandidateDiffView {
     pub candidate_id: String,
     pub label: String,
+    #[serde(default)]
+    pub kind: CandidateKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_file: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -318,6 +374,10 @@ pub struct ReviewComment {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExperimentDetail {
     pub experiment: Experiment,
+    #[serde(default)]
+    pub adoption_status: AdoptionStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adopted_candidate_id: Option<String>,
     pub candidates: Vec<Candidate>,
     pub diffs: Vec<CandidateDiffView>,
     pub scenarios: Vec<Scenario>,

@@ -164,6 +164,16 @@ pub fn apply_candidate_patch(
         set_prompt_text(&mut next, instructions)?;
     }
 
+    if !patch.instructions_replace.is_empty() {
+        let mut current = extract_prompt_text(&next);
+        for (from, to) in &patch.instructions_replace {
+            if !from.is_empty() {
+                current = current.replace(from, to);
+            }
+        }
+        set_prompt_text(&mut next, &current)?;
+    }
+
     if let Some(input_text) = &patch.input_text {
         replace_first_user_text(&mut next, input_text);
     }
@@ -1007,5 +1017,27 @@ mod tests {
             resolve_candidate_base_request(&baseline, std::slice::from_ref(&orphan), &orphan)
                 .unwrap_err();
         assert!(matches!(err2, AssayError::NotFound(_)));
+    }
+
+    #[test]
+    fn apply_candidate_patch_applies_scenario_instructions_replace() {
+        let baseline = CanonicalRequest {
+            api_kind: ApiKind::Responses,
+            model: "gpt-test".into(),
+            body: json!({"instructions": "Rule A\nCurrent: old step\n"}),
+            headers: std::collections::BTreeMap::new(),
+            source_ref: None,
+            source_kind: None,
+        };
+        let patch = CandidatePatch {
+            instructions: Some("Rule A\nRule B\nCurrent: old step\n".into()),
+            instructions_replace: vec![("Current: old step".into(), "Current: new step".into())],
+            ..Default::default()
+        };
+        let patched = apply_candidate_patch(&baseline, &patch).unwrap();
+        assert_eq!(
+            patched.body["instructions"],
+            "Rule A\nRule B\nCurrent: new step\n"
+        );
     }
 }

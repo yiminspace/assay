@@ -84,7 +84,9 @@ interface DiffViewProps {
   experimentId: string;
   diffs: CandidateDiffView[];
   selectedCandidateId: string | null;
+  adoptedCandidateId?: string | null;
   onSelectCandidate: (candidateId: string) => void;
+  onAdoptCandidate?: (candidateId: string) => void;
   reviews: ReviewComment[];
   queuedReviewIds: Set<string>;
   capabilities: HostCapabilities;
@@ -109,7 +111,9 @@ interface DiffViewProps {
 export function DiffView({
   diffs,
   selectedCandidateId,
+  adoptedCandidateId,
   onSelectCandidate,
+  onAdoptCandidate,
   reviews,
   queuedReviewIds,
   capabilities,
@@ -256,6 +260,11 @@ export function DiffView({
                 setComposerAnchor(null);
               }}
             >
+              {adoptedCandidateId && d.candidate_id === adoptedCandidateId && (
+                <span className="as-chip-adopted-dot" title="当前待落码版本">
+                  ●
+                </span>
+              )}
               <span>{d.label}</span>
               <span className="as-delta">
                 <span className="as-delta-add">+{d.added_lines}</span>
@@ -269,6 +278,34 @@ export function DiffView({
       <div className="as-meta-bar">
         <div className="as-meta-left">
           <span className="as-cand-title">{activeDiff.label}</span>
+          {adoptedCandidateId && activeDiff.candidate_id === adoptedCandidateId && (
+            <span className="as-badge as-adopted-badge" data-testid="diff-adopted-badge">
+              待落码
+            </span>
+          )}
+          {onAdoptCandidate &&
+            activeDiff.kind !== "replay" &&
+            activeDiff.label !== "replay" &&
+            adoptedCandidateId !== activeDiff.candidate_id && (
+              <button
+                type="button"
+                className="as-badge as-badge-btn as-adopt-btn"
+                data-testid="btn-adopt-candidate"
+                onClick={() => onAdoptCandidate(activeDiff.candidate_id)}
+                title="将此版本设为待落码版本"
+              >
+                设为待落码
+              </button>
+            )}
+          {activeDiff.target_file && (
+            <span
+              className="as-badge as-target-file"
+              data-testid="diff-target-file"
+              title={`待落码目标文件：${activeDiff.target_file}`}
+            >
+              {activeDiff.target_file}
+            </span>
+          )}
           {activeDiff.base_label && (
             <span
               className="as-badge is-base"

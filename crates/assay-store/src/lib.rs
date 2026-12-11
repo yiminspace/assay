@@ -4,11 +4,11 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use assay_core::{
-    AssayError, AssertionOutcome, Candidate, CandidateDiffView, CandidatePatch, CanonicalRequest,
-    Experiment, ExperimentDetail, ExperimentSummary, ResponseSummary, Result, ReviewComment,
-    ReviewIntent, RunDetail, RunRecord, Scenario, TranslationEntry, TranslationStatus,
-    build_candidate_diff_view_against, extract_run_messages, now_iso,
-    resolve_candidate_base_request,
+    AdoptionStatus, AssayError, AssertionOutcome, Candidate, CandidateDiffView, CandidateKind,
+    CandidatePatch, CandidateTreeNode, CanonicalRequest, Experiment, ExperimentDetail,
+    ExperimentSummary, ResponseSummary, Result, ReviewComment, ReviewIntent, RunDetail, RunRecord,
+    Scenario, TranslationEntry, TranslationStatus, build_candidate_diff_view_against,
+    extract_run_messages, now_iso, resolve_candidate_base_request,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
@@ -118,6 +118,14 @@ CREATE TABLE IF NOT EXISTS reviews (
 
 CREATE INDEX IF NOT EXISTS idx_reviews_exp
     ON reviews(experiment_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS experiment_adoption (
+    experiment_id TEXT PRIMARY KEY,
+    status TEXT NOT NULL DEFAULT 'active',
+    adopted_candidate_id TEXT,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY (experiment_id) REFERENCES experiments(id) ON DELETE CASCADE
+);
 "#;
 
 struct ExperimentSummaryRow {
@@ -347,6 +355,26 @@ impl AssayStore {
 
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
+            let candidates = self.list_candidates(&row.id)?;
+            let (adoption_status, explicit_adopted) = self.get_experiment_adoption(&row.id)?;
+            let adopted_candidate_id = resolve_adopted_candidate_id(explicit_adopted, &candidates);
+            let run_stats = self.candidate_run_stats(&conn, &row.id)?;
+            let tree_nodes: Vec<CandidateTreeNode> = candidates
+                .iter()
+                .map(|c| {
+                    let (rc, pc, fc) = run_stats.get(&c.id).copied().unwrap_or((0, 0, 0));
+                    CandidateTreeNode {
+                        id: c.id.clone(),
+                        label: c.label.clone(),
+                        parent_id: c.parent_id.clone(),
+                        kind: effective_candidate_kind(c),
+                        target_file: c.patch.target_file.clone(),
+                        run_count: rc,
+                        passed_count: pc,
+                        failed_count: fc,
+                    }
+                })
+                .collect();
             out.push(ExperimentSummary {
                 id: row.id,
                 title: row.title,
@@ -354,11 +382,103 @@ impl AssayStore {
                 labels: serde_json::from_str(&row.labels_json)?,
                 candidate_count: row.candidate_count.max(0) as usize,
                 run_count: row.run_count.max(0) as usize,
+                adoption_status,
+                adopted_candidate_id,
+                candidates: tree_nodes,
                 created_at: row.created_at,
                 updated_at: row.updated_at,
             });
         }
         Ok(out)
+    }
+
+    pub fn get_experiment_adoption(
+        &self,
+        experiment_id: &str,
+    ) -> Result<(AdoptionStatus, Option<String>)> {
+        let conn = self.conn()?;
+        let row = conn
+            .query_row(
+                "SELECT status, adopted_candidate_id FROM experiment_adoption WHERE experiment_id = ?1",
+                params![experiment_id],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
+            )
+            .optional()
+            .map_err(sql_err)?;
+        let Some((status_s, adopted)) = row else {
+            return Ok((AdoptionStatus::Active, None));
+        };
+        let status = match status_s.as_str() {
+            "discarded" => AdoptionStatus::Discarded,
+            _ => AdoptionStatus::Active,
+        };
+        Ok((status, adopted))
+    }
+
+    pub fn set_experiment_adoption(
+        &self,
+        experiment_id: &str,
+        status: Option<AdoptionStatus>,
+        adopted_candidate_id: Option<Option<String>>,
+    ) -> Result<(AdoptionStatus, Option<String>)> {
+        let _ = self.get_experiment(experiment_id)?;
+        let (cur_status, cur_adopted) = self.get_experiment_adoption(experiment_id)?;
+        let next_status = status.unwrap_or(cur_status);
+        let next_adopted = match adopted_candidate_id {
+            Some(Some(ref cref)) => {
+                let found = self.find_candidate(experiment_id, cref)?;
+                Some(found.id)
+            }
+            Some(None) => None,
+            None => cur_adopted,
+        };
+        let status_s = match next_status {
+            AdoptionStatus::Active => "active",
+            AdoptionStatus::Discarded => "discarded",
+        };
+        let conn = self.conn()?;
+        conn.execute(
+            "INSERT INTO experiment_adoption (experiment_id, status, adopted_candidate_id, updated_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(experiment_id) DO UPDATE SET
+               status = excluded.status,
+               adopted_candidate_id = excluded.adopted_candidate_id,
+               updated_at = excluded.updated_at",
+            params![experiment_id, status_s, next_adopted, now_iso()],
+        )
+        .map_err(sql_err)?;
+        let candidates = self.list_candidates(experiment_id)?;
+        Ok((
+            next_status,
+            resolve_adopted_candidate_id(next_adopted, &candidates),
+        ))
+    }
+
+    fn candidate_run_stats(
+        &self,
+        conn: &Connection,
+        experiment_id: &str,
+    ) -> Result<HashMap<String, (usize, usize, usize)>> {
+        let mut stmt = conn
+            .prepare("SELECT candidate_id, status FROM runs WHERE experiment_id = ?1")
+            .map_err(sql_err)?;
+        let mut stats: HashMap<String, (usize, usize, usize)> = HashMap::new();
+        let rows = stmt
+            .query_map(params![experiment_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
+            .map_err(sql_err)?;
+        for item in rows {
+            let (cid, status) = item.map_err(sql_err)?;
+            let entry = stats.entry(cid).or_insert((0, 0, 0));
+            entry.0 += 1;
+            if status == "passed" {
+                entry.1 += 1;
+            } else if status == "failed" || status == "error" {
+                entry.2 += 1;
+            }
+        }
+        Ok(stats)
     }
 
     pub fn insert_candidate(&self, cand: &Candidate) -> Result<()> {
@@ -856,6 +976,8 @@ impl AssayStore {
                 Err(missing_msg) => CandidateDiffView {
                     candidate_id: c.id.clone(),
                     label: c.label.clone(),
+                    kind: c.patch.kind,
+                    target_file: c.patch.target_file.clone(),
                     parent_id: c.parent_id.clone(),
                     base_label: None,
                     rationale: c.rationale.clone(),
@@ -870,8 +992,13 @@ impl AssayStore {
             })
             .collect();
 
+        let (adoption_status, explicit_adopted) = self.get_experiment_adoption(experiment_id)?;
+        let adopted_candidate_id = resolve_adopted_candidate_id(explicit_adopted, &candidates);
+
         Ok(ExperimentDetail {
             experiment,
+            adoption_status,
+            adopted_candidate_id,
             candidates,
             diffs,
             scenarios,
@@ -879,6 +1006,30 @@ impl AssayStore {
             reviews,
         })
     }
+}
+
+fn effective_candidate_kind(c: &Candidate) -> CandidateKind {
+    if c.patch.kind == CandidateKind::Replay || c.label == "replay" {
+        CandidateKind::Replay
+    } else {
+        CandidateKind::Change
+    }
+}
+
+fn resolve_adopted_candidate_id(
+    explicit: Option<String>,
+    candidates: &[Candidate],
+) -> Option<String> {
+    if let Some(cid) = explicit
+        && candidates.iter().any(|c| c.id == cid)
+    {
+        return Some(cid);
+    }
+    candidates
+        .iter()
+        .rev()
+        .find(|c| effective_candidate_kind(c) == CandidateKind::Change)
+        .map(|c| c.id.clone())
 }
 
 struct RunRow {
@@ -1024,5 +1175,59 @@ mod tests {
             TranslationStatus::Ready
         );
         assert_eq!(detail2.diffs[0].hunks[0].after_zh, "新规则");
+        assert_eq!(detail2.adoption_status, AdoptionStatus::Active);
+        assert_eq!(
+            detail2.adopted_candidate_id.as_deref(),
+            Some(cand.id.as_str())
+        );
+
+        let cand2 = Candidate {
+            id: new_id("cand"),
+            experiment_id: exp_id.clone(),
+            label: "v2".into(),
+            parent_id: Some(cand.id.clone()),
+            patch: CandidatePatch {
+                instructions: Some("Newer rule".into()),
+                target_file: Some("prompts/test.md".into()),
+                ..Default::default()
+            },
+            rationale: "Refine rule".into(),
+            created_at: now_iso(),
+        };
+        store.insert_candidate(&cand2).unwrap();
+
+        // Defaults to latest change candidate (v2)
+        let summaries = store.list_experiments(Some("conv_1"), 10).unwrap();
+        assert_eq!(summaries[0].candidates.len(), 2);
+        assert_eq!(
+            summaries[0].candidates[1].parent_id.as_deref(),
+            Some(cand.id.as_str())
+        );
+        assert_eq!(
+            summaries[0].adopted_candidate_id.as_deref(),
+            Some(cand2.id.as_str())
+        );
+
+        // Explicitly adopt v1, then discard & restore
+        let (st, adopted) = store
+            .set_experiment_adoption(
+                &exp_id,
+                Some(AdoptionStatus::Active),
+                Some(Some(cand.id.clone())),
+            )
+            .unwrap();
+        assert_eq!(st, AdoptionStatus::Active);
+        assert_eq!(adopted.as_deref(), Some(cand.id.as_str()));
+
+        let (st2, _) = store
+            .set_experiment_adoption(&exp_id, Some(AdoptionStatus::Discarded), None)
+            .unwrap();
+        assert_eq!(st2, AdoptionStatus::Discarded);
+
+        let (st3, adopted3) = store
+            .set_experiment_adoption(&exp_id, Some(AdoptionStatus::Active), None)
+            .unwrap();
+        assert_eq!(st3, AdoptionStatus::Active);
+        assert_eq!(adopted3.as_deref(), Some(cand.id.as_str()));
     }
 }

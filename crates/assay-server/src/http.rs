@@ -3,7 +3,9 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use assay_core::{AssayConfig, AssayError, Result, ReviewComment, ReviewIntent, new_id, now_iso};
+use assay_core::{
+    AdoptionStatus, AssayConfig, AssayError, Result, ReviewComment, ReviewIntent, new_id, now_iso,
+};
 use assay_store::AssayStore;
 use assay_translate::{queue_experiment_hunks, translate_experiment_now};
 use axum::extract::{Path as AxumPath, Query, State};
@@ -60,6 +62,7 @@ pub fn build_router(state: AppState) -> Router {
             "/api/experiments/{id}/translate",
             post(api_translate_experiment),
         )
+        .route("/api/experiments/{id}/adoption", post(api_set_adoption))
         .route("/api/experiments/{id}/reviews", post(api_create_review))
         .route("/api/reviews/{id}", delete(api_delete_review))
         .route("/api/runs/{id}", get(api_get_run))
@@ -193,6 +196,50 @@ async fn api_translate_experiment(
         }
     });
     Ok(Json(json!({ "queued": queued, "experiment_id": id })))
+}
+
+#[derive(Debug, Deserialize)]
+struct SetAdoptionReq {
+    #[serde(default)]
+    status: Option<AdoptionStatus>,
+    #[serde(default)]
+    adopted_candidate_id: Option<String>,
+    #[serde(default)]
+    clear_adopted_candidate: bool,
+    #[serde(default)]
+    conversation_id: Option<String>,
+}
+
+async fn api_set_adoption(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<SetAdoptionReq>,
+) -> std::result::Result<Json<Value>, ApiErr> {
+    let adopted_arg = if req.clear_adopted_candidate {
+        Some(None)
+    } else {
+        req.adopted_candidate_id.map(Some)
+    };
+    let (status, adopted) = state
+        .store
+        .set_experiment_adoption(&id, req.status, adopted_arg)?;
+    let detail = state.store.get_experiment_detail(&id)?;
+    let conv_id = req
+        .conversation_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let experiments = state.store.list_experiments(conv_id, 40)?;
+    let _ = state.events_tx.send(ServerEvent {
+        kind: "adoption_updated".to_string(),
+        experiment_id: id,
+    });
+    Ok(Json(json!({
+        "adoption_status": status,
+        "adopted_candidate_id": adopted,
+        "detail": detail,
+        "experiments": experiments
+    })))
 }
 
 #[derive(Debug, Deserialize)]
