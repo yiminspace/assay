@@ -29,6 +29,7 @@ export default function App() {
   });
   const [detail, setDetail] = useState<ExperimentDetail | null>(null);
   const [detailsByExpId, setDetailsByExpId] = useState<Record<string, ExperimentDetail>>({});
+  const [payloadGeneration, setPayloadGeneration] = useState(0);
   const [loadingExpIds, setLoadingExpIds] = useState<Set<string>>(() => new Set());
   const [viewAllDiffs, setViewAllDiffs] = useState(false);
   const [translationConfigured, setTranslationConfigured] = useState(true);
@@ -64,9 +65,16 @@ export default function App() {
   const viewAllDiffsRef = useRef(false);
   viewAllDiffsRef.current = viewAllDiffs;
   const expReqSeqRef = useRef(0);
+  const expDetailSeqRef = useRef<Record<string, number>>({});
   const tabRef = useRef<"diff" | "runs">("diff");
   tabRef.current = tab;
   const switcherRef = useRef<HTMLDivElement | null>(null);
+
+  const bumpExpDetailSeq = useCallback((expId: string): number => {
+    const next = (expDetailSeqRef.current[expId] ?? 0) + 1;
+    expDetailSeqRef.current[expId] = next;
+    return next;
+  }, []);
 
   const isWide = viewportWidth >= 900;
 
@@ -201,6 +209,7 @@ export default function App() {
         nextTab === "diff" &&
         (Boolean(opts?.forceViewAll) || transport.capabilities.isMcpApp || !hasExplicitBrowserExp);
 
+      ++expReqSeqRef.current;
       tabRef.current = nextTab;
       activeExpRef.current = nextId;
       activeCandRef.current = resolvedCand;
@@ -210,7 +219,9 @@ export default function App() {
       setActiveCandId(resolvedCand);
       setDetail(nextDetail);
       setViewAllDiffs(nextViewAll);
+      setPayloadGeneration((g) => g + 1);
       if (nextDetail) {
+        bumpExpDetailSeq(nextDetail.experiment.id);
         setDetailsByExpId((prev) => ({ ...prev, [nextDetail.experiment.id]: nextDetail }));
       }
       syncBrowserUrl(
@@ -221,15 +232,20 @@ export default function App() {
         opts?.syncConversation ? nextConvId : undefined,
       );
     },
-    [syncBrowserUrl, transport.capabilities.isMcpApp],
+    [bumpExpDetailSeq, syncBrowserUrl, transport.capabilities.isMcpApp],
   );
 
   const refreshActiveExperiment = useCallback(
     async (expId: string) => {
+      const navSeq = expReqSeqRef.current;
+      const detailSeq = expDetailSeqRef.current[expId] ?? 0;
       try {
         const fresh = await transport.getExperiment(expId);
+        if (!isMountedRef.current || (expDetailSeqRef.current[expId] ?? 0) !== detailSeq) {
+          return;
+        }
         setDetailsByExpId((prev) => ({ ...prev, [expId]: fresh }));
-        if (activeExpRef.current === expId) {
+        if (navSeq === expReqSeqRef.current && activeExpRef.current === expId) {
           const prevAdopted = detailRef.current?.adopted_candidate_id ?? null;
           const nextAdopted = fresh.adopted_candidate_id ?? null;
           const currentCand = activeCandRef.current;
@@ -245,13 +261,17 @@ export default function App() {
             const resolvedCand = resolveCandidateId(fresh, null);
             activeCandRef.current = resolvedCand;
             setActiveCandId(resolvedCand);
+            if (!viewAllDiffsRef.current) {
+              const urlCand = fresh.diffs.length > 1 ? resolvedCand : null;
+              syncBrowserUrl(expId, tabRef.current, urlCand, "replace");
+            }
           }
         }
       } catch {
         // Ignore transient refresh failure
       }
     },
-    [transport],
+    [syncBrowserUrl, transport],
   );
 
   useEffect(() => {
@@ -293,13 +313,24 @@ export default function App() {
 
   useEffect(() => {
     if (tab !== "diff" || !viewAllDiffs || experiments.length <= 1) return;
-    const missing = experiments.filter(
-      (exp) => !detailsByExpIdRef.current[exp.id] && !inflightExpIdsRef.current.has(exp.id),
-    );
+    const missing = experiments.filter((exp) => {
+      if (inflightExpIdsRef.current.has(exp.id)) return false;
+      const cached = detailsByExpIdRef.current[exp.id];
+      if (!cached) return true;
+      return (
+        cached.experiment.updated_at !== exp.updated_at ||
+        cached.candidates.length !== exp.candidate_count ||
+        cached.runs.length !== exp.run_count ||
+        (cached.adopted_candidate_id ?? null) !== (exp.adopted_candidate_id ?? null) ||
+        (cached.adoption_status ?? "active") !== (exp.adoption_status ?? "active")
+      );
+    });
     if (missing.length === 0) return;
 
+    const seqByExp = new Map<string, number>();
     for (const exp of missing) {
       inflightExpIdsRef.current.add(exp.id);
+      seqByExp.set(exp.id, expDetailSeqRef.current[exp.id] ?? 0);
     }
     setLoadingExpIds(new Set(inflightExpIdsRef.current));
 
@@ -307,7 +338,10 @@ export default function App() {
       missing.map(async (exp) => {
         try {
           const fetched = await transport.getExperiment(exp.id);
-          if (isMountedRef.current) {
+          if (
+            isMountedRef.current &&
+            (expDetailSeqRef.current[exp.id] ?? 0) === seqByExp.get(exp.id)
+          ) {
             setDetailsByExpId((prev) => ({ ...prev, [exp.id]: fetched }));
             if (activeExpRef.current === exp.id && !detailRef.current) {
               detailRef.current = fetched;
@@ -381,6 +415,7 @@ export default function App() {
       tabRef.current = urlTab;
       setTab(urlTab);
       if (nextViewAll) {
+        ++expReqSeqRef.current;
         return;
       }
       if (urlExpId && urlExpId !== activeExpRef.current) {
@@ -426,6 +461,7 @@ export default function App() {
     preferredCandId?: string | null,
   ) => {
     const reqSeq = ++expReqSeqRef.current;
+    const detailSeq = expDetailSeqRef.current[expId] ?? 0;
     const nextTab = nextTabOverride ?? tabRef.current;
     const cached = detailsByExpIdRef.current[expId] ?? null;
     viewAllDiffsRef.current = false;
@@ -443,6 +479,9 @@ export default function App() {
     syncBrowserUrl(expId, nextTab, (cached?.diffs.length ?? 0) > 1 ? cachedCand : null, "push");
     try {
       const next = await transport.getExperiment(expId);
+      if ((expDetailSeqRef.current[expId] ?? 0) !== detailSeq) {
+        return;
+      }
       setDetailsByExpId((prev) => ({ ...prev, [expId]: next }));
       if (reqSeq === expReqSeqRef.current && activeExpRef.current === expId) {
         const userPickedDuringFetch = activeCandRef.current !== cachedCand;
@@ -472,6 +511,7 @@ export default function App() {
     expId: string,
     opts: { status?: AdoptionStatus; adopted_candidate_id?: string },
   ) => {
+    const mutationSeq = bumpExpDetailSeq(expId);
     try {
       const res = await transport.setAdoption({
         experiment_id: expId,
@@ -479,6 +519,9 @@ export default function App() {
         adopted_candidate_id: opts.adopted_candidate_id,
         conversation_id: conversationId,
       });
+      if ((expDetailSeqRef.current[expId] ?? 0) !== mutationSeq) {
+        return;
+      }
       if (res.experiments) {
         setExperiments(res.experiments);
       }
@@ -526,6 +569,7 @@ export default function App() {
   };
 
   const handleSelectAllDiffs = () => {
+    ++expReqSeqRef.current;
     viewAllDiffsRef.current = true;
     tabRef.current = "diff";
     setViewAllDiffs(true);
@@ -950,6 +994,7 @@ export default function App() {
               experiments={experiments}
               detailsByExpId={detailsByExpId}
               loadingExpIds={loadingExpIds}
+              selectionResetKey={payloadGeneration}
               queuedReviewIds={queuedReviewIds}
               capabilities={capabilities}
               isWide={isWide}
