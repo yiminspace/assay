@@ -679,9 +679,19 @@ pub fn build_candidate_diff_view_against(
         other_changes.push(format!("header: {k}"));
     }
 
+    let effective_kind = if candidate.patch.kind == crate::models::CandidateKind::Replay
+        || candidate.label == "replay"
+    {
+        crate::models::CandidateKind::Replay
+    } else {
+        crate::models::CandidateKind::Change
+    };
+
     CandidateDiffView {
         candidate_id: candidate.id.clone(),
         label: candidate.label.clone(),
+        kind: effective_kind,
+        target_file: candidate.patch.target_file.clone(),
         parent_id: candidate.parent_id.clone(),
         base_label,
         rationale: candidate.rationale.clone(),

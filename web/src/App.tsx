@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
+  AdoptionStatus,
   DiffHunk,
   ExperimentDetail,
   ExperimentSummary,
@@ -7,9 +8,12 @@ import type {
   InitialStatePayload,
 } from "./types";
 import { createTransport } from "./lib/transport";
+import { partitionExperimentsForTree } from "./lib/candidateTree";
+import { AllDiffsView } from "./components/AllDiffsView";
 import { DiffView } from "./components/DiffView";
+import { ExperimentTreeMenu } from "./components/ExperimentTreeMenu";
 import { RunsView } from "./components/RunsView";
-import { IconAssayMark, IconCheck, IconChevronDown, IconX } from "./components/Icons";
+import { IconAssayMark, IconChevronDown } from "./components/Icons";
 
 export default function App() {
   const transport = useMemo(() => createTransport(), []);
@@ -24,6 +28,9 @@ export default function App() {
     return new URLSearchParams(window.location.search).get("candidate");
   });
   const [detail, setDetail] = useState<ExperimentDetail | null>(null);
+  const [detailsByExpId, setDetailsByExpId] = useState<Record<string, ExperimentDetail>>({});
+  const [loadingExpIds, setLoadingExpIds] = useState<Set<string>>(() => new Set());
+  const [viewAllDiffs, setViewAllDiffs] = useState(false);
   const [translationConfigured, setTranslationConfigured] = useState(true);
   const [tab, setTab] = useState<"diff" | "runs">("diff");
   const [loading, setLoading] = useState(true);
@@ -44,8 +51,18 @@ export default function App() {
   activeExpRef.current = activeExpId;
   const activeCandRef = useRef<string | null>(activeCandId);
   activeCandRef.current = activeCandId;
+  const conversationIdRef = useRef<string | null>(null);
+  conversationIdRef.current = conversationId;
+  const experimentsRef = useRef<ExperimentSummary[]>([]);
+  experimentsRef.current = experiments;
+  const isMountedRef = useRef(true);
   const detailRef = useRef<ExperimentDetail | null>(null);
   detailRef.current = detail;
+  const detailsByExpIdRef = useRef<Record<string, ExperimentDetail>>({});
+  detailsByExpIdRef.current = detailsByExpId;
+  const inflightExpIdsRef = useRef<Set<string>>(new Set());
+  const viewAllDiffsRef = useRef(false);
+  viewAllDiffsRef.current = viewAllDiffs;
   const expReqSeqRef = useRef(0);
   const tabRef = useRef<"diff" | "runs">("diff");
   tabRef.current = tab;
@@ -62,6 +79,10 @@ export default function App() {
     if (preferred && diffs.some((d) => d.candidate_id === preferred)) {
       return preferred;
     }
+    const adopted = nextDetail?.adopted_candidate_id;
+    if (adopted && diffs.some((d) => d.candidate_id === adopted)) {
+      return adopted;
+    }
     return diffs[diffs.length - 1].candidate_id;
   };
 
@@ -71,6 +92,7 @@ export default function App() {
       nextTab: "diff" | "runs",
       nextCandId: string | null,
       historyMode: "replace" | "push",
+      nextConvId?: string | null,
     ) => {
       if (
         capabilities.isMcpApp ||
@@ -81,6 +103,13 @@ export default function App() {
       }
       try {
         const url = new URL(window.location.href);
+        if (nextConvId !== undefined) {
+          if (nextConvId) {
+            url.searchParams.set("conversation_id", nextConvId);
+          } else {
+            url.searchParams.delete("conversation_id");
+          }
+        }
         if (nextExpId) {
           url.searchParams.set("experiment", nextExpId);
         } else {
@@ -119,15 +148,23 @@ export default function App() {
   }, []);
 
   const applyPayload = useCallback(
-    (payload: InitialStatePayload) => {
+    (
+      payload: InitialStatePayload,
+      opts?: { forceViewAll?: boolean; historyMode?: "replace" | "push"; syncConversation?: boolean },
+    ) => {
       setLoading(false);
+      const nextConvId =
+        payload.conversation_id !== undefined ? (payload.conversation_id ?? null) : conversationIdRef.current;
       if (payload.conversation_id !== undefined) {
-        setConversationId(payload.conversation_id ?? null);
+        conversationIdRef.current = nextConvId;
+        setConversationId(nextConvId);
       }
       if (payload.translation_configured !== undefined) {
         setTranslationConfigured(Boolean(payload.translation_configured));
       }
-      setExperiments(payload.experiments ?? []);
+      const nextExps = payload.experiments ?? [];
+      experimentsRef.current = nextExps;
+      setExperiments(nextExps);
       const nextTab: "diff" | "runs" =
         payload.tab === "runs" ? "runs" : payload.tab === "diff" ? "diff" : tabRef.current;
       if (payload.tab === "diff" || payload.tab === "runs") {
@@ -136,28 +173,53 @@ export default function App() {
       const nextId =
         payload.active_experiment_id ??
         payload.detail?.experiment.id ??
-        payload.experiments?.[0]?.id ??
+        nextExps[0]?.id ??
         null;
       const nextDetail = payload.detail ?? null;
       const resolvedCand = resolveCandidateId(nextDetail, activeCandRef.current);
       const urlCand = (nextDetail?.diffs.length ?? 0) > 1 ? resolvedCand : null;
+      const hasExplicitBrowserExp =
+        !transport.capabilities.isMcpApp &&
+        typeof window !== "undefined" &&
+        window.location.protocol.startsWith("http") &&
+        new URLSearchParams(window.location.search).has("experiment");
+      const isConversationScoped = Boolean(nextConvId);
+      const nextViewAll =
+        isConversationScoped &&
+        nextExps.length > 1 &&
+        nextTab === "diff" &&
+        (Boolean(opts?.forceViewAll) || transport.capabilities.isMcpApp || !hasExplicitBrowserExp);
+
       tabRef.current = nextTab;
       activeExpRef.current = nextId;
       activeCandRef.current = resolvedCand;
       detailRef.current = nextDetail;
+      viewAllDiffsRef.current = nextViewAll;
       setActiveExpId(nextId);
       setActiveCandId(resolvedCand);
       setDetail(nextDetail);
-      syncBrowserUrl(nextId, nextTab, urlCand, "replace");
+      setViewAllDiffs(nextViewAll);
+      if (nextDetail) {
+        setDetailsByExpId((prev) => ({ ...prev, [nextDetail.experiment.id]: nextDetail }));
+      }
+      syncBrowserUrl(
+        nextViewAll ? null : nextId,
+        nextTab,
+        nextViewAll ? null : urlCand,
+        opts?.historyMode ?? "replace",
+        opts?.syncConversation ? nextConvId : undefined,
+      );
     },
-    [syncBrowserUrl],
+    [syncBrowserUrl, transport.capabilities.isMcpApp],
   );
 
   const refreshActiveExperiment = useCallback(
     async (expId: string) => {
       try {
         const fresh = await transport.getExperiment(expId);
+        setDetailsByExpId((prev) => ({ ...prev, [expId]: fresh }));
         if (activeExpRef.current === expId) {
+          detailRef.current = fresh;
           setDetail(fresh);
         }
       } catch {
@@ -190,33 +252,112 @@ export default function App() {
       onTheme: (t) => setMode(t),
       onCapabilities: (caps) => setCapabilities(caps),
       onServerEvent: (eid) => {
-        if (activeExpRef.current === eid) {
+        if (activeExpRef.current === eid || (viewAllDiffsRef.current && detailsByExpIdRef.current[eid])) {
           void refreshActiveExperiment(eid);
         }
       },
     });
   }, [transport, applyPayload, refreshActiveExperiment]);
 
-  const hasPendingTranslation = Boolean(
-    translationConfigured && detail?.diffs.some((d) => d.pending_translations > 0),
-  );
   useEffect(() => {
-    if (!hasPendingTranslation || !activeExpId) return;
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (tab !== "diff" || !viewAllDiffs || experiments.length <= 1) return;
+    const missing = experiments.filter(
+      (exp) => !detailsByExpIdRef.current[exp.id] && !inflightExpIdsRef.current.has(exp.id),
+    );
+    if (missing.length === 0) return;
+
+    for (const exp of missing) {
+      inflightExpIdsRef.current.add(exp.id);
+    }
+    setLoadingExpIds(new Set(inflightExpIdsRef.current));
+
+    void Promise.all(
+      missing.map(async (exp) => {
+        try {
+          const fetched = await transport.getExperiment(exp.id);
+          if (isMountedRef.current) {
+            setDetailsByExpId((prev) => ({ ...prev, [exp.id]: fetched }));
+            if (activeExpRef.current === exp.id && !detailRef.current) {
+              detailRef.current = fetched;
+              setDetail(fetched);
+            }
+          }
+        } catch {
+          // Ignore individual experiment fetch failure
+        } finally {
+          inflightExpIdsRef.current.delete(exp.id);
+          if (isMountedRef.current) {
+            setLoadingExpIds(new Set(inflightExpIdsRef.current));
+          }
+        }
+      }),
+    );
+  }, [tab, viewAllDiffs, experiments, transport]);
+
+  const pendingTranslationExpIds = useMemo(() => {
+    if (!translationConfigured) return [];
+    if (tab === "diff" && viewAllDiffs && experiments.length > 1) {
+      return experiments
+        .filter((exp) =>
+          detailsByExpId[exp.id]?.diffs.some((d) => d.pending_translations > 0),
+        )
+        .map((exp) => exp.id);
+    }
+    if (activeExpId && detail?.diffs.some((d) => d.pending_translations > 0)) {
+      return [activeExpId];
+    }
+    return [];
+  }, [translationConfigured, tab, viewAllDiffs, experiments, detailsByExpId, activeExpId, detail]);
+
+  useEffect(() => {
+    if (pendingTranslationExpIds.length === 0) return;
     const timer = setInterval(() => {
-      void refreshActiveExperiment(activeExpId);
+      for (const eid of pendingTranslationExpIds) {
+        void refreshActiveExperiment(eid);
+      }
     }, 1500);
     return () => clearInterval(timer);
-  }, [hasPendingTranslation, activeExpId, refreshActiveExperiment]);
+  }, [pendingTranslationExpIds, refreshActiveExperiment]);
 
   useEffect(() => {
     if (capabilities.isMcpApp || typeof window === "undefined") return;
     const onPopState = () => {
       const params = new URLSearchParams(window.location.search);
+      const urlConvId = params.get("conversation_id");
       const urlExpId = params.get("experiment");
       const urlTab: "diff" | "runs" = params.get("tab") === "runs" ? "runs" : "diff";
       const urlCandId = params.get("candidate");
+
+      if ((urlConvId ?? null) !== (conversationIdRef.current ?? null)) {
+        void transport
+          .getState(urlConvId, urlExpId)
+          .then((payload) => {
+            payload.tab = urlTab;
+            applyPayload(payload);
+          })
+          .catch(() => showToast("加载实验失败"));
+        return;
+      }
+
+      const nextViewAll =
+        Boolean(conversationIdRef.current) &&
+        experimentsRef.current.length > 1 &&
+        urlTab === "diff" &&
+        !urlExpId;
+      viewAllDiffsRef.current = nextViewAll;
+      setViewAllDiffs(nextViewAll);
       tabRef.current = urlTab;
       setTab(urlTab);
+      if (nextViewAll) {
+        return;
+      }
       if (urlExpId && urlExpId !== activeExpRef.current) {
         const reqSeq = ++expReqSeqRef.current;
         activeExpRef.current = urlExpId;
@@ -252,21 +393,34 @@ export default function App() {
     };
     window.addEventListener("popstate", onPopState);
     return () => window.removeEventListener("popstate", onPopState);
-  }, [capabilities.isMcpApp, transport, showToast]);
+  }, [capabilities.isMcpApp, transport, showToast, applyPayload]);
 
-  const handleSelectExperiment = async (expId: string) => {
+  const handleSelectExperiment = async (
+    expId: string,
+    nextTabOverride?: "diff" | "runs",
+    preferredCandId?: string | null,
+  ) => {
     const reqSeq = ++expReqSeqRef.current;
+    const nextTab = nextTabOverride ?? tabRef.current;
+    const cached = detailsByExpIdRef.current[expId] ?? null;
+    viewAllDiffsRef.current = false;
+    tabRef.current = nextTab;
     activeExpRef.current = expId;
-    activeCandRef.current = null;
-    detailRef.current = null;
+    const cachedCand = preferredCandId ?? resolveCandidateId(cached, null);
+    activeCandRef.current = cachedCand;
+    detailRef.current = cached;
+    setViewAllDiffs(false);
+    setTab(nextTab);
     setActiveExpId(expId);
-    setActiveCandId(null);
+    setActiveCandId(cachedCand);
+    setDetail(cached);
     setSwitcherOpen(false);
-    syncBrowserUrl(expId, tabRef.current, null, "push");
+    syncBrowserUrl(expId, nextTab, (cached?.diffs.length ?? 0) > 1 ? cachedCand : null, "push");
     try {
       const next = await transport.getExperiment(expId);
+      setDetailsByExpId((prev) => ({ ...prev, [expId]: next }));
       if (reqSeq === expReqSeqRef.current && activeExpRef.current === expId) {
-        const resolvedCand = resolveCandidateId(next, activeCandRef.current);
+        const resolvedCand = resolveCandidateId(next, preferredCandId ?? activeCandRef.current);
         const urlCand = next.diffs.length > 1 ? resolvedCand : null;
         activeCandRef.current = resolvedCand;
         detailRef.current = next;
@@ -275,10 +429,91 @@ export default function App() {
         syncBrowserUrl(expId, tabRef.current, urlCand, "replace");
       }
     } catch {
-      if (reqSeq === expReqSeqRef.current && activeExpRef.current === expId) {
+      if (reqSeq === expReqSeqRef.current && activeExpRef.current === expId && !cached) {
         showToast("加载实验失败");
       }
     }
+  };
+
+  const handleSelectTreeCandidate = (expId: string, candidateId: string) => {
+    void handleSelectExperiment(expId, "diff", candidateId);
+  };
+
+  const handleSetAdoption = async (
+    expId: string,
+    opts: { status?: AdoptionStatus; adopted_candidate_id?: string },
+  ) => {
+    try {
+      const res = await transport.setAdoption({
+        experiment_id: expId,
+        status: opts.status,
+        adopted_candidate_id: opts.adopted_candidate_id,
+        conversation_id: conversationId,
+      });
+      if (res.experiments) {
+        setExperiments(res.experiments);
+      }
+      if (res.detail) {
+        setDetailsByExpId((prev) => ({ ...prev, [expId]: res.detail! }));
+        if (activeExpRef.current === expId) {
+          detailRef.current = res.detail;
+          setDetail(res.detail);
+        }
+      }
+      if (opts.status === "discarded") {
+        showToast("已移入「已放弃」分组");
+      } else if (opts.adopted_candidate_id) {
+        showToast("已更新待落码版本");
+      } else if (opts.status === "active") {
+        showToast("已恢复到待落码清单");
+      }
+    } catch {
+      showToast("更新状态失败");
+    }
+  };
+
+  const handleAdoptCandidate = (expId: string, candidateId: string) => {
+    void handleSetAdoption(expId, { status: "active", adopted_candidate_id: candidateId });
+  };
+
+  const handleDiscardExperiment = (expId: string) => {
+    void handleSetAdoption(expId, { status: "discarded" });
+  };
+
+  const handleRestoreExperiment = (expId: string) => {
+    void handleSetAdoption(expId, { status: "active" });
+  };
+
+  const handleSelectAllDiffs = () => {
+    viewAllDiffsRef.current = true;
+    tabRef.current = "diff";
+    setViewAllDiffs(true);
+    setTab("diff");
+    setSwitcherOpen(false);
+    syncBrowserUrl(null, "diff", null, "push");
+  };
+
+  const handleScopeToConversationAllDiffs = async (targetConvId: string) => {
+    setSwitcherOpen(false);
+    try {
+      const scoped = await transport.getState(targetConvId, null);
+      scoped.tab = "diff";
+      applyPayload(scoped, {
+        forceViewAll: true,
+        historyMode: "push",
+        syncConversation: true,
+      });
+    } catch {
+      showToast("加载该会话改动失败");
+    }
+  };
+
+  const handleJumpToExperimentRuns = (expId: string) => {
+    void handleSelectExperiment(expId, "runs");
+  };
+
+  const handleJumpToExperimentDiff = (expId: string) => {
+    void handleSelectExperiment(expId, "diff");
   };
 
   const handleSelectCandidate = (candidateId: string) => {
@@ -291,6 +526,10 @@ export default function App() {
   const handleSelectTab = (nextTab: "diff" | "runs") => {
     tabRef.current = nextTab;
     setTab(nextTab);
+    if (nextTab === "diff" && viewAllDiffsRef.current && experiments.length > 1) {
+      syncBrowserUrl(null, "diff", null, "push");
+      return;
+    }
     const urlCand = (detailRef.current?.diffs.length ?? 0) > 1 ? activeCandRef.current : null;
     syncBrowserUrl(activeExpRef.current, nextTab, urlCand, "push");
   };
@@ -326,27 +565,36 @@ export default function App() {
     }
   };
 
-  const handleRetryTranslation = async () => {
-    if (!activeExpId) return;
+  const handleRetryTranslation = async (targetExpId?: string) => {
+    const eid = targetExpId ?? activeExpId;
+    if (!eid) return;
     showToast("正在重新翻译改动块…");
     try {
-      const updated = await transport.retryTranslation(activeExpId, true);
-      if (updated) setDetail(updated);
+      const updated = await transport.retryTranslation(eid, true);
+      if (updated) {
+        setDetailsByExpId((prev) => ({ ...prev, [eid]: updated }));
+        if (activeExpRef.current === eid) {
+          detailRef.current = updated;
+          setDetail(updated);
+        }
+      }
     } catch {
       showToast("翻译服务未配置或不可用");
     }
   };
 
-  const handleSubmitComment = async (params: {
-    candidateId: string;
-    hunk: DiffHunk;
-    side: "before" | "after";
-    lang: "zh" | "en";
-    selectedQuote?: string;
-    body: string;
-    mode: "context" | "copy";
-  }) => {
-    if (!activeExpId) return;
+  const handleSubmitCommentFor = async (
+    targetExpId: string,
+    params: {
+      candidateId: string;
+      hunk: DiffHunk;
+      side: "before" | "after";
+      lang: "zh" | "en";
+      selectedQuote?: string;
+      body: string;
+      mode: "context" | "copy";
+    },
+  ) => {
     const dispatchedTo = params.mode === "context" ? "model_context" : "clipboard";
     const quoteEn = params.selectedQuote
       ? params.lang === "en"
@@ -364,7 +612,7 @@ export default function App() {
         : params.hunk.after_zh || params.hunk.before_zh;
 
     const res = await transport.saveReview({
-      experiment_id: activeExpId,
+      experiment_id: targetExpId,
       candidate_id: params.candidateId,
       hunk_id: params.hunk.hunk_id,
       quote_en: quoteEn,
@@ -374,7 +622,11 @@ export default function App() {
       dispatched_to: dispatchedTo,
     });
     if (res.detail) {
-      setDetail(res.detail);
+      setDetailsByExpId((prev) => ({ ...prev, [targetExpId]: res.detail! }));
+      if (activeExpRef.current === targetExpId) {
+        detailRef.current = res.detail;
+        setDetail(res.detail);
+      }
     }
 
     if (params.mode === "context") {
@@ -399,11 +651,28 @@ export default function App() {
     }
   };
 
-  const handleDeleteComment = async (reviewId: string) => {
+  const handleSubmitComment = async (params: {
+    candidateId: string;
+    hunk: DiffHunk;
+    side: "before" | "after";
+    lang: "zh" | "en";
+    selectedQuote?: string;
+    body: string;
+    mode: "context" | "copy";
+  }) => {
+    if (!activeExpId) return;
+    await handleSubmitCommentFor(activeExpId, params);
+  };
+
+  const handleDeleteCommentFor = async (targetExpId: string, reviewId: string) => {
     try {
       const updated = await transport.deleteReview(reviewId);
       if (updated) {
-        setDetail(updated);
+        setDetailsByExpId((prev) => ({ ...prev, [targetExpId]: updated }));
+        if (activeExpRef.current === targetExpId) {
+          detailRef.current = updated;
+          setDetail(updated);
+        }
       }
       const next = pendingComments.filter((item) => item.reviewId !== reviewId);
       if (next.length !== pendingComments.length) {
@@ -414,6 +683,11 @@ export default function App() {
     } catch {
       showToast("删除评论失败");
     }
+  };
+
+  const handleDeleteComment = async (reviewId: string) => {
+    if (!activeExpId) return;
+    await handleDeleteCommentFor(activeExpId, reviewId);
   };
 
   const handleClearContext = async () => {
@@ -449,6 +723,22 @@ export default function App() {
     [experiments, activeExpId],
   );
 
+  const activeConvIdFromExp =
+    !conversationId
+      ? (activeSummary?.conversation_id ?? detail?.experiment.conversation_id ?? null)
+      : null;
+  const { promotableCount } = useMemo(
+    () => partitionExperimentsForTree(experiments),
+    [experiments],
+  );
+  const canAggregateDiffs = Boolean(conversationId) && experiments.length > 1;
+  const isAggregatedDiff = tab === "diff" && viewAllDiffs && canAggregateDiffs;
+  const showNarrowSwitcher =
+    experiments.length > 1 ||
+    (experiments.length === 1 &&
+      (experiments[0]?.candidates?.length ?? experiments[0]?.candidate_count ?? 0) > 1);
+  const switcherCount =
+    isAggregatedDiff && promotableCount > 0 ? promotableCount : experiments.length;
   const runCount = detail?.runs.length ?? 0;
 
   return (
@@ -460,7 +750,7 @@ export default function App() {
       <header className="as-topbar" data-testid="assay-topbar">
         <div className="as-topbar-left" ref={switcherRef}>
           {!isWide && (
-            experiments.length <= 1 ? (
+            !showNarrowSwitcher ? (
               <span
                 className="as-single-title"
                 title={activeSummary?.title ?? detail?.experiment.title ?? "Assay"}
@@ -475,59 +765,38 @@ export default function App() {
                   data-testid="exp-switcher-btn"
                   aria-expanded={switcherOpen}
                   onClick={() => setSwitcherOpen((v) => !v)}
-                  title={activeSummary?.title ?? "切换本对话实验"}
+                  title={isAggregatedDiff ? "本对话全部待落码改动" : (activeSummary?.title ?? "切换本对话实验")}
                 >
                   <span className="as-switcher-label">
-                    {activeSummary?.title ?? detail?.experiment.title ?? "选择实验"}
+                    {isAggregatedDiff
+                      ? "全部改动"
+                      : (activeSummary?.title ?? detail?.experiment.title ?? "选择实验")}
                   </span>
-                  <span className="as-switcher-count">{experiments.length}</span>
+                  <span className="as-switcher-count">{switcherCount}</span>
                   <IconChevronDown />
                 </button>
                 {switcherOpen && (
                   <div className="as-switcher-menu" role="menu" data-testid="exp-switcher-menu">
-                    <div className="as-switcher-head">
-                      {conversationId ? "本对话实验（最新在前）" : "全部实验"}
-                    </div>
-                    {experiments.map((exp, idx) => {
-                      const active = exp.id === activeExpId;
-                      return (
-                        <div
-                          key={exp.id}
-                          className={`as-switcher-item ${active ? "is-active" : ""}`}
-                        >
-                          <button
-                            type="button"
-                            role="menuitem"
-                            className="as-switcher-item-btn"
-                            data-testid={`switch-exp-${exp.id}`}
-                            onClick={() => void handleSelectExperiment(exp.id)}
-                          >
-                            <span className="as-switcher-check">
-                              {active ? <IconCheck /> : null}
-                            </span>
-                            <span className="as-switcher-item-body">
-                              <span className="as-switcher-item-title">
-                                {idx === 0 && <span className="as-latest-dot">最新</span>}
-                                {exp.title}
-                              </span>
-                              <span className="as-switcher-item-meta">
-                                {exp.candidate_count} 候选 · {exp.run_count} 运行
-                              </span>
-                            </span>
-                          </button>
-                          {conversationId && (
-                            <button
-                              type="button"
-                              className="as-switcher-rm"
-                              aria-label={`移除 ${exp.title}`}
-                              onClick={() => void handleUnpin(exp.id)}
-                            >
-                              <IconX />
-                            </button>
-                          )}
-                        </div>
-                      );
-                    })}
+                    <ExperimentTreeMenu
+                      variant="menu"
+                      conversationId={conversationId}
+                      experiments={experiments}
+                      activeExpId={activeExpId}
+                      activeCandId={activeCandId}
+                      isAggregatedDiff={isAggregatedDiff}
+                      canAggregateDiffs={canAggregateDiffs}
+                      activeConvIdFromExp={activeConvIdFromExp}
+                      onSelectAllDiffs={handleSelectAllDiffs}
+                      onScopeToConversationAllDiffs={(cid) =>
+                        void handleScopeToConversationAllDiffs(cid)
+                      }
+                      onSelectExperiment={(eid) => void handleSelectExperiment(eid)}
+                      onSelectCandidate={handleSelectTreeCandidate}
+                      onAdoptCandidate={handleAdoptCandidate}
+                      onDiscardExperiment={handleDiscardExperiment}
+                      onRestoreExperiment={handleRestoreExperiment}
+                      onUnpinExperiment={(eid) => void handleUnpin(eid)}
+                    />
                   </div>
                 )}
               </div>
@@ -537,7 +806,13 @@ export default function App() {
             <div className="as-wide-brand">
               <IconAssayMark />
               <span className="as-brand-name">Assay</span>
-              {detail && <span className="as-wide-title">{detail.experiment.title}</span>}
+              {isAggregatedDiff ? (
+                <span className="as-wide-title">
+                  全部改动 ({promotableCount > 0 ? `${promotableCount} 待落码` : experiments.length})
+                </span>
+              ) : (
+                detail && <span className="as-wide-title">{detail.experiment.title}</span>
+              )}
             </div>
           )}
         </div>
@@ -599,26 +874,25 @@ export default function App() {
               onChange={(e) => setSearchQuery(e.target.value)}
             />
             <div className="as-sidebar-list">
-              {filteredExperiments.map((exp) => (
-                <button
-                  key={exp.id}
-                  type="button"
-                  className={`as-side-item ${exp.id === activeExpId ? "is-active" : ""}`}
-                  data-testid={`side-exp-${exp.id}`}
-                  onClick={() => void handleSelectExperiment(exp.id)}
-                >
-                  <div className="as-side-title">{exp.title}</div>
-                  <div className="as-side-meta">
-                    <span>{exp.id}</span>
-                    <span>
-                      {exp.candidate_count} 候选 · {exp.run_count} 运行
-                    </span>
-                  </div>
-                </button>
-              ))}
-              {filteredExperiments.length === 0 && (
-                <div className="as-side-empty">没有匹配的实验</div>
-              )}
+              <ExperimentTreeMenu
+                variant="sidebar"
+                conversationId={conversationId}
+                experiments={filteredExperiments}
+                activeExpId={activeExpId}
+                activeCandId={activeCandId}
+                isAggregatedDiff={isAggregatedDiff}
+                canAggregateDiffs={canAggregateDiffs && !searchQuery.trim()}
+                activeConvIdFromExp={!searchQuery.trim() ? activeConvIdFromExp : null}
+                onSelectAllDiffs={handleSelectAllDiffs}
+                onScopeToConversationAllDiffs={(cid) =>
+                  void handleScopeToConversationAllDiffs(cid)
+                }
+                onSelectExperiment={(eid) => void handleSelectExperiment(eid)}
+                onSelectCandidate={handleSelectTreeCandidate}
+                onAdoptCandidate={handleAdoptCandidate}
+                onDiscardExperiment={handleDiscardExperiment}
+                onRestoreExperiment={handleRestoreExperiment}
+              />
             </div>
           </aside>
         )}
@@ -629,6 +903,27 @@ export default function App() {
         >
           {loading ? (
             <div className="as-empty">加载中…</div>
+          ) : isAggregatedDiff ? (
+            <AllDiffsView
+              experiments={experiments}
+              detailsByExpId={detailsByExpId}
+              loadingExpIds={loadingExpIds}
+              queuedReviewIds={queuedReviewIds}
+              capabilities={capabilities}
+              isWide={isWide}
+              bilingualWide={bilingualWide}
+              translationConfigured={translationConfigured}
+              onToggleBilingualWide={() => setBilingualWide((v) => !v)}
+              onRetryTranslation={(eid) => void handleRetryTranslation(eid)}
+              onOpenLink={(url) => void transport.openLink(url)}
+              onJumpToExperimentRuns={handleJumpToExperimentRuns}
+              onJumpToExperimentDiff={handleJumpToExperimentDiff}
+              onAdoptCandidate={handleAdoptCandidate}
+              onDiscardExperiment={handleDiscardExperiment}
+              onRestoreExperiment={handleRestoreExperiment}
+              onSubmitComment={handleSubmitCommentFor}
+              onDeleteComment={handleDeleteCommentFor}
+            />
           ) : !detail ? (
             <div className="as-empty" data-testid="empty-state">
               {conversationId
@@ -641,7 +936,11 @@ export default function App() {
               experimentId={detail.experiment.id}
               diffs={detail.diffs}
               selectedCandidateId={activeCandId}
+              adoptedCandidateId={
+                detail.adoption_status === "discarded" ? null : detail.adopted_candidate_id
+              }
               onSelectCandidate={handleSelectCandidate}
+              onAdoptCandidate={(cid) => handleAdoptCandidate(detail.experiment.id, cid)}
               reviews={detail.reviews}
               queuedReviewIds={queuedReviewIds}
               capabilities={capabilities}

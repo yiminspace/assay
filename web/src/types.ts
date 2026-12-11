@@ -1,10 +1,22 @@
 export type TranslationStatus = "pending" | "ready" | "failed";
 export type ReviewIntent = "comment" | "changes";
 export type InlineSegKind = "equal" | "delete" | "insert";
+export type AdoptionStatus = "active" | "discarded";
 
 export interface InlineSegment {
   kind: InlineSegKind;
   text: string;
+}
+
+export interface CandidateTreeNode {
+  id: string;
+  label: string;
+  parent_id?: string | null;
+  kind?: CandidateKind;
+  target_file?: string | null;
+  run_count: number;
+  passed_count: number;
+  failed_count: number;
 }
 
 export interface ExperimentSummary {
@@ -14,6 +26,9 @@ export interface ExperimentSummary {
   labels: Record<string, string>;
   candidate_count: number;
   run_count: number;
+  adoption_status?: AdoptionStatus;
+  adopted_candidate_id?: string | null;
+  candidates?: CandidateTreeNode[];
   created_at: string;
   updated_at: string;
 }
@@ -48,9 +63,13 @@ export interface DiffHunk {
   note?: string | null;
 }
 
+export type CandidateKind = "change" | "replay";
+
 export interface CandidateDiffView {
   candidate_id: string;
   label: string;
+  kind?: CandidateKind;
+  target_file?: string | null;
   parent_id?: string | null;
   base_label?: string | null;
   rationale: string;
@@ -156,10 +175,19 @@ export interface ExperimentDetail {
     created_at: string;
     updated_at: string;
   };
+  adoption_status?: AdoptionStatus;
+  adopted_candidate_id?: string | null;
   candidates: Candidate[];
   diffs: CandidateDiffView[];
   runs: RunRecord[];
   reviews: ReviewComment[];
+}
+
+export interface SetAdoptionResult {
+  adoption_status: AdoptionStatus;
+  adopted_candidate_id?: string | null;
+  detail?: ExperimentDetail | null;
+  experiments?: ExperimentSummary[];
 }
 
 export interface InitialStatePayload {

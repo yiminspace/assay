@@ -1,4 +1,8 @@
-use assay_core::{AssayConfig, AssayError, Result, ReviewComment, ReviewIntent, new_id, now_iso};
+use std::sync::Mutex;
+
+use assay_core::{
+    AdoptionStatus, AssayConfig, AssayError, Result, ReviewComment, ReviewIntent, new_id, now_iso,
+};
 use assay_store::AssayStore;
 use assay_translate::{queue_experiment_hunks, translate_experiment_now};
 use serde_json::{Value, json};
@@ -12,11 +16,16 @@ static MCP_APP_HTML: &str = include_str!("../../../web/dist-mcp/index.html");
 pub struct McpServer {
     store: AssayStore,
     config: AssayConfig,
+    last_conversation_id: Mutex<Option<String>>,
 }
 
 impl McpServer {
     pub fn new(store: AssayStore, config: AssayConfig) -> Self {
-        Self { store, config }
+        Self {
+            store,
+            config,
+            last_conversation_id: Mutex::new(None),
+        }
     }
 
     pub async fn run_stdio(&self) -> Result<()> {
@@ -309,6 +318,25 @@ impl McpServer {
                     "_meta": {
                         "ui": { "visibility": ["app"] }
                     }
+                },
+                {
+                    "name": "assay_set_adoption",
+                    "title": "Set experiment adoption status or adopted candidate",
+                    "description": "Mark a candidate as the adopted (promotable) node for an experiment, or mark an experiment as discarded/active.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "experiment_id": { "type": "string" },
+                            "status": { "type": "string", "enum": ["active", "discarded"] },
+                            "adopted_candidate_id": { "type": "string" },
+                            "conversation_id": { "type": "string" }
+                        },
+                        "required": ["experiment_id"],
+                        "additionalProperties": false
+                    },
+                    "_meta": {
+                        "ui": { "visibility": ["app"] }
+                    }
                 }
             ]
         })
@@ -333,6 +361,7 @@ impl McpServer {
             "assay_delete_review" => self.tool_delete_review(&args),
             "assay_get_run" => self.tool_get_run(&args),
             "assay_unpin_experiment" => self.tool_unpin_experiment(&args),
+            "assay_set_adoption" => self.tool_set_adoption(&args),
             other => Err(AssayError::NotFound(format!("unknown tool '{other}'"))),
         }
     }
@@ -355,6 +384,10 @@ impl McpServer {
             .and_then(Value::as_str)
             .unwrap_or("diff")
             .to_string();
+
+        if let Ok(mut guard) = self.last_conversation_id.lock() {
+            *guard = conv_id.clone();
+        }
 
         if let (Some(c), Some(e)) = (conv_id.as_deref(), exp_id.as_deref()) {
             let _ = self.store.pin_experiment_to_conversation(c, e);
@@ -406,18 +439,25 @@ impl McpServer {
     }
 
     async fn tool_get_state(&self, args: &Value) -> Result<Value> {
-        let conv_id = args
+        let explicit_conv_id = args
             .get("conversation_id")
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|s| !s.is_empty());
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let conv_id = explicit_conv_id.or_else(|| {
+            self.last_conversation_id
+                .lock()
+                .ok()
+                .and_then(|guard| guard.clone())
+        });
         let exp_id = args
             .get("experiment_id")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty());
 
-        let experiments = self.store.list_experiments(conv_id, 40)?;
+        let experiments = self.store.list_experiments(conv_id.as_deref(), 40)?;
         let target_id = exp_id
             .map(ToString::to_string)
             .or_else(|| experiments.first().map(|e| e.id.clone()));
@@ -601,6 +641,48 @@ impl McpServer {
         Ok(json!({
             "content": [{ "type": "text", "text": format!("Unpinned {eid}") }],
             "structuredContent": { "experiments": experiments }
+        }))
+    }
+
+    fn tool_set_adoption(&self, args: &Value) -> Result<Value> {
+        let eid = args
+            .get("experiment_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| AssayError::Validation("experiment_id is required".into()))?;
+        let status = match args.get("status").and_then(Value::as_str) {
+            Some("discarded") => Some(AdoptionStatus::Discarded),
+            Some("active") => Some(AdoptionStatus::Active),
+            Some(other) => {
+                return Err(AssayError::Validation(format!(
+                    "invalid adoption status '{other}'"
+                )));
+            }
+            None => None,
+        };
+        let adopted_arg = args
+            .get("adopted_candidate_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| Some(s.to_string()));
+        let (next_status, next_adopted) =
+            self.store
+                .set_experiment_adoption(eid, status, adopted_arg)?;
+        let detail = compact_detail_for_mcp(self.store.get_experiment_detail(eid)?);
+        let conv_id = args
+            .get("conversation_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let experiments = self.store.list_experiments(conv_id, 40)?;
+        Ok(json!({
+            "content": [{ "type": "text", "text": format!("Updated adoption for {eid}") }],
+            "structuredContent": {
+                "adoption_status": next_status,
+                "adopted_candidate_id": next_adopted,
+                "detail": detail,
+                "experiments": experiments
+            }
         }))
     }
 

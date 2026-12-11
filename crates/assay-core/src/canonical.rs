@@ -164,6 +164,10 @@ pub fn apply_candidate_patch(
         set_prompt_text(&mut next, instructions)?;
     }
 
+    if !patch.instructions_replace.is_empty() {
+        apply_instructions_replace(&mut next, &patch.instructions_replace);
+    }
+
     if let Some(input_text) = &patch.input_text {
         replace_first_user_text(&mut next, input_text);
     }
@@ -317,6 +321,61 @@ pub fn set_prompt_text(req: &mut CanonicalRequest, text: &str) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn apply_replacements_to_str(input: &str, pairs: &[(String, String)]) -> Option<String> {
+    let mut current = input.to_string();
+    let mut changed = false;
+    for (from, to) in pairs {
+        if !from.is_empty() && current.contains(from.as_str()) {
+            current = current.replace(from, to);
+            changed = true;
+        }
+    }
+    changed.then_some(current)
+}
+
+fn apply_instructions_replace(req: &mut CanonicalRequest, pairs: &[(String, String)]) {
+    match req.api_kind {
+        ApiKind::Responses => {
+            if let Some(existing) = req.body.get("instructions").and_then(Value::as_str)
+                && let Some(updated) = apply_replacements_to_str(existing, pairs)
+                && let Some(obj) = req.body.as_object_mut()
+            {
+                obj.insert("instructions".to_string(), Value::String(updated));
+            }
+        }
+        ApiKind::Chat => {
+            let Some(messages) = req.body.get_mut("messages").and_then(Value::as_array_mut) else {
+                return;
+            };
+            for msg in messages.iter_mut() {
+                let is_sys = matches!(
+                    msg.get("role").and_then(Value::as_str),
+                    Some("system" | "developer")
+                );
+                if !is_sys {
+                    continue;
+                }
+                if let Some(content) = msg.get_mut("content") {
+                    if let Some(s) = content.as_str() {
+                        if let Some(updated) = apply_replacements_to_str(s, pairs) {
+                            *content = Value::String(updated);
+                        }
+                    } else if let Some(parts) = content.as_array_mut() {
+                        for part in parts.iter_mut() {
+                            if let Some(text) = part.get("text").and_then(Value::as_str)
+                                && let Some(updated) = apply_replacements_to_str(text, pairs)
+                                && let Some(pobj) = part.as_object_mut()
+                            {
+                                pobj.insert("text".to_string(), Value::String(updated));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn replace_first_user_text(req: &mut CanonicalRequest, text: &str) {
@@ -1007,5 +1066,78 @@ mod tests {
             resolve_candidate_base_request(&baseline, std::slice::from_ref(&orphan), &orphan)
                 .unwrap_err();
         assert!(matches!(err2, AssayError::NotFound(_)));
+    }
+
+    #[test]
+    fn apply_candidate_patch_applies_scenario_instructions_replace() {
+        let baseline = CanonicalRequest {
+            api_kind: ApiKind::Responses,
+            model: "gpt-test".into(),
+            body: json!({"instructions": "Rule A\nCurrent: old step\n"}),
+            headers: std::collections::BTreeMap::new(),
+            source_ref: None,
+            source_kind: None,
+        };
+        let patch = CandidatePatch {
+            instructions: Some("Rule A\nRule B\nCurrent: old step\n".into()),
+            instructions_replace: vec![("Current: old step".into(), "Current: new step".into())],
+            ..Default::default()
+        };
+        let patched = apply_candidate_patch(&baseline, &patch).unwrap();
+        assert_eq!(
+            patched.body["instructions"],
+            "Rule A\nRule B\nCurrent: new step\n"
+        );
+
+        // No-op when instructions are absent (must not inject empty instructions)
+        let empty_resp = CanonicalRequest {
+            api_kind: ApiKind::Responses,
+            model: "gpt-test".into(),
+            body: json!({"input": []}),
+            headers: std::collections::BTreeMap::new(),
+            source_ref: None,
+            source_kind: None,
+        };
+        let untouched = apply_candidate_patch(
+            &empty_resp,
+            &CandidatePatch {
+                instructions_replace: vec![("missing".into(), "new".into())],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(untouched.body.get("instructions").is_none());
+
+        // Chat with multiple system/developer messages updates in place without duplicating
+        let multi_chat = CanonicalRequest {
+            api_kind: ApiKind::Chat,
+            model: "gpt-test".into(),
+            body: json!({
+                "messages": [
+                    {"role": "system", "content": "Base policy"},
+                    {"role": "developer", "content": "Current: old step"},
+                    {"role": "user", "content": "Hi"}
+                ]
+            }),
+            headers: std::collections::BTreeMap::new(),
+            source_ref: None,
+            source_kind: None,
+        };
+        let patched_chat = apply_candidate_patch(
+            &multi_chat,
+            &CandidatePatch {
+                instructions_replace: vec![(
+                    "Current: old step".into(),
+                    "Current: new step".into(),
+                )],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(patched_chat.body["messages"][0]["content"], "Base policy");
+        assert_eq!(
+            patched_chat.body["messages"][1]["content"],
+            "Current: new step"
+        );
     }
 }
