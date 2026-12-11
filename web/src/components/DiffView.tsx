@@ -206,19 +206,30 @@ export function DiffView({
   const handleSubmit = async (hunk: DiffHunk) => {
     const trimmed = draftText.trim();
     if (!trimmed || submitting || !composerAnchor) return;
+    const submittedAnchor = composerAnchor;
     setSubmitting(true);
     try {
       await onSubmitComment({
         candidateId: activeDiff.candidate_id,
         hunk,
-        side: composerAnchor.side,
-        lang: composerAnchor.lang,
-        selectedQuote: composerAnchor.selectedQuote,
+        side: submittedAnchor.side,
+        lang: submittedAnchor.lang,
+        selectedQuote: submittedAnchor.selectedQuote,
         body: trimmed,
         mode: submitMode,
       });
-      setDraftText("");
-      setComposerAnchor(null);
+      setComposerAnchor((prev) => {
+        const same =
+          prev &&
+          prev.hunkId === submittedAnchor.hunkId &&
+          prev.side === submittedAnchor.side &&
+          prev.lang === submittedAnchor.lang;
+        if (same) {
+          setDraftText("");
+          return null;
+        }
+        return prev;
+      });
     } finally {
       setSubmitting(false);
     }
