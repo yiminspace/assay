@@ -10,8 +10,17 @@ use assay_core::{
     Scenario, TranslationEntry, TranslationStatus, build_candidate_diff_view_against,
     extract_run_messages, now_iso, resolve_candidate_base_request,
 };
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use serde::Deserialize;
 use serde_json::Value;
+
+#[derive(Debug, Default, Deserialize)]
+struct PatchTreeMeta {
+    #[serde(default)]
+    kind: CandidateKind,
+    #[serde(default)]
+    target_file: Option<String>,
+}
 
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS experiments (
@@ -355,26 +364,11 @@ impl AssayStore {
 
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
-            let candidates = self.list_candidates(&row.id)?;
-            let (adoption_status, explicit_adopted) = self.get_experiment_adoption(&row.id)?;
-            let adopted_candidate_id = resolve_adopted_candidate_id(explicit_adopted, &candidates);
-            let run_stats = self.candidate_run_stats(&conn, &row.id)?;
-            let tree_nodes: Vec<CandidateTreeNode> = candidates
-                .iter()
-                .map(|c| {
-                    let (rc, pc, fc) = run_stats.get(&c.id).copied().unwrap_or((0, 0, 0));
-                    CandidateTreeNode {
-                        id: c.id.clone(),
-                        label: c.label.clone(),
-                        parent_id: c.parent_id.clone(),
-                        kind: effective_candidate_kind(c),
-                        target_file: c.patch.target_file.clone(),
-                        run_count: rc,
-                        passed_count: pc,
-                        failed_count: fc,
-                    }
-                })
-                .collect();
+            let tree_nodes = self.load_candidate_tree_nodes(&conn, &row.id)?;
+            let (adoption_status, explicit_adopted) =
+                Self::read_experiment_adoption(&conn, &row.id)?;
+            let adopted_candidate_id =
+                resolve_adopted_candidate_id_from_nodes(explicit_adopted, &tree_nodes);
             out.push(ExperimentSummary {
                 id: row.id,
                 title: row.title,
@@ -392,11 +386,10 @@ impl AssayStore {
         Ok(out)
     }
 
-    pub fn get_experiment_adoption(
-        &self,
+    fn read_experiment_adoption(
+        conn: &Connection,
         experiment_id: &str,
     ) -> Result<(AdoptionStatus, Option<String>)> {
-        let conn = self.conn()?;
         let row = conn
             .query_row(
                 "SELECT status, adopted_candidate_id FROM experiment_adoption WHERE experiment_id = ?1",
@@ -415,29 +408,69 @@ impl AssayStore {
         Ok((status, adopted))
     }
 
+    pub fn get_experiment_adoption(
+        &self,
+        experiment_id: &str,
+    ) -> Result<(AdoptionStatus, Option<String>)> {
+        let conn = self.conn()?;
+        Self::read_experiment_adoption(&conn, experiment_id)
+    }
+
     pub fn set_experiment_adoption(
         &self,
         experiment_id: &str,
         status: Option<AdoptionStatus>,
         adopted_candidate_id: Option<Option<String>>,
     ) -> Result<(AdoptionStatus, Option<String>)> {
-        let _ = self.get_experiment(experiment_id)?;
-        let (cur_status, cur_adopted) = self.get_experiment_adoption(experiment_id)?;
+        let mut conn = self.conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql_err)?;
+
+        let exists: Option<i64> = tx
+            .query_row(
+                "SELECT 1 FROM experiments WHERE id = ?1",
+                params![experiment_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(sql_err)?;
+        if exists.is_none() {
+            return Err(AssayError::NotFound(format!(
+                "experiment '{experiment_id}' not found"
+            )));
+        }
+
+        let (cur_status, cur_adopted) = Self::read_experiment_adoption(&tx, experiment_id)?;
         let next_status = status.unwrap_or(cur_status);
+        let nodes = self.load_candidate_tree_nodes(&tx, experiment_id)?;
+
         let next_adopted = match adopted_candidate_id {
             Some(Some(ref cref)) => {
-                let found = self.find_candidate(experiment_id, cref)?;
-                Some(found.id)
+                let found = nodes
+                    .iter()
+                    .find(|n| n.id == *cref || n.label == *cref)
+                    .ok_or_else(|| {
+                        AssayError::NotFound(format!(
+                            "candidate '{cref}' not found in experiment '{experiment_id}'"
+                        ))
+                    })?;
+                if found.kind == CandidateKind::Replay {
+                    return Err(AssayError::Validation(
+                        "cannot adopt an ad-hoc replay candidate".to_string(),
+                    ));
+                }
+                Some(found.id.clone())
             }
             Some(None) => None,
             None => cur_adopted,
         };
+
         let status_s = match next_status {
             AdoptionStatus::Active => "active",
             AdoptionStatus::Discarded => "discarded",
         };
-        let conn = self.conn()?;
-        conn.execute(
+        tx.execute(
             "INSERT INTO experiment_adoption (experiment_id, status, adopted_candidate_id, updated_at)
              VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT(experiment_id) DO UPDATE SET
@@ -447,11 +480,60 @@ impl AssayStore {
             params![experiment_id, status_s, next_adopted, now_iso()],
         )
         .map_err(sql_err)?;
-        let candidates = self.list_candidates(experiment_id)?;
+        tx.commit().map_err(sql_err)?;
+
         Ok((
             next_status,
-            resolve_adopted_candidate_id(next_adopted, &candidates),
+            resolve_adopted_candidate_id_from_nodes(next_adopted, &nodes),
         ))
+    }
+
+    fn load_candidate_tree_nodes(
+        &self,
+        conn: &Connection,
+        experiment_id: &str,
+    ) -> Result<Vec<CandidateTreeNode>> {
+        let run_stats = self.candidate_run_stats(conn, experiment_id)?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, label, parent_id, patch_json
+                 FROM candidates
+                 WHERE experiment_id = ?1
+                 ORDER BY created_at ASC",
+            )
+            .map_err(sql_err)?;
+        let rows = stmt
+            .query_map(params![experiment_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            })
+            .map_err(sql_err)?;
+        let mut out = Vec::new();
+        for item in rows {
+            let (id, label, parent_id, patch_s) = item.map_err(sql_err)?;
+            let meta: PatchTreeMeta = serde_json::from_str(&patch_s).unwrap_or_default();
+            let kind = if meta.kind == CandidateKind::Replay || label == "replay" {
+                CandidateKind::Replay
+            } else {
+                CandidateKind::Change
+            };
+            let (rc, pc, fc) = run_stats.get(&id).copied().unwrap_or((0, 0, 0));
+            out.push(CandidateTreeNode {
+                id,
+                label,
+                parent_id,
+                kind,
+                target_file: meta.target_file,
+                run_count: rc,
+                passed_count: pc,
+                failed_count: fc,
+            });
+        }
+        Ok(out)
     }
 
     fn candidate_run_stats(
@@ -976,7 +1058,7 @@ impl AssayStore {
                 Err(missing_msg) => CandidateDiffView {
                     candidate_id: c.id.clone(),
                     label: c.label.clone(),
-                    kind: c.patch.kind,
+                    kind: effective_candidate_kind(c),
                     target_file: c.patch.target_file.clone(),
                     parent_id: c.parent_id.clone(),
                     base_label: None,
@@ -1021,7 +1103,9 @@ fn resolve_adopted_candidate_id(
     candidates: &[Candidate],
 ) -> Option<String> {
     if let Some(cid) = explicit
-        && candidates.iter().any(|c| c.id == cid)
+        && candidates
+            .iter()
+            .any(|c| c.id == cid && effective_candidate_kind(c) == CandidateKind::Change)
     {
         return Some(cid);
     }
@@ -1030,6 +1114,24 @@ fn resolve_adopted_candidate_id(
         .rev()
         .find(|c| effective_candidate_kind(c) == CandidateKind::Change)
         .map(|c| c.id.clone())
+}
+
+fn resolve_adopted_candidate_id_from_nodes(
+    explicit: Option<String>,
+    nodes: &[CandidateTreeNode],
+) -> Option<String> {
+    if let Some(cid) = explicit
+        && nodes
+            .iter()
+            .any(|n| n.id == cid && n.kind == CandidateKind::Change)
+    {
+        return Some(cid);
+    }
+    nodes
+        .iter()
+        .rev()
+        .find(|n| n.kind == CandidateKind::Change)
+        .map(|n| n.id.clone())
 }
 
 struct RunRow {
@@ -1229,5 +1331,29 @@ mod tests {
             .unwrap();
         assert_eq!(st3, AdoptionStatus::Active);
         assert_eq!(adopted3.as_deref(), Some(cand.id.as_str()));
+
+        // Ad-hoc replay candidates cannot be adopted
+        let replay_cand = Candidate {
+            id: new_id("cand"),
+            experiment_id: exp_id.clone(),
+            label: "replay".into(),
+            parent_id: None,
+            patch: CandidatePatch {
+                kind: CandidateKind::Replay,
+                instructions: Some("Replay probe".into()),
+                ..Default::default()
+            },
+            rationale: String::new(),
+            created_at: now_iso(),
+        };
+        store.insert_candidate(&replay_cand).unwrap();
+        let err = store
+            .set_experiment_adoption(
+                &exp_id,
+                Some(AdoptionStatus::Active),
+                Some(Some(replay_cand.id)),
+            )
+            .unwrap_err();
+        assert!(matches!(err, AssayError::Validation(_)));
     }
 }

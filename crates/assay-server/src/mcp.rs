@@ -385,10 +385,8 @@ impl McpServer {
             .unwrap_or("diff")
             .to_string();
 
-        if let Some(ref c) = conv_id
-            && let Ok(mut guard) = self.last_conversation_id.lock()
-        {
-            *guard = Some(c.clone());
+        if let Ok(mut guard) = self.last_conversation_id.lock() {
+            *guard = conv_id.clone();
         }
 
         if let (Some(c), Some(e)) = (conv_id.as_deref(), exp_id.as_deref()) {
@@ -671,19 +669,12 @@ impl McpServer {
             self.store
                 .set_experiment_adoption(eid, status, adopted_arg)?;
         let detail = compact_detail_for_mcp(self.store.get_experiment_detail(eid)?);
-        let explicit_conv_id = args
+        let conv_id = args
             .get("conversation_id")
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string);
-        let conv_id = explicit_conv_id.or_else(|| {
-            self.last_conversation_id
-                .lock()
-                .ok()
-                .and_then(|guard| guard.clone())
-        });
-        let experiments = self.store.list_experiments(conv_id.as_deref(), 40)?;
+            .filter(|s| !s.is_empty());
+        let experiments = self.store.list_experiments(conv_id, 40)?;
         Ok(json!({
             "content": [{ "type": "text", "text": format!("Updated adoption for {eid}") }],
             "structuredContent": {

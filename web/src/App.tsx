@@ -51,6 +51,11 @@ export default function App() {
   activeExpRef.current = activeExpId;
   const activeCandRef = useRef<string | null>(activeCandId);
   activeCandRef.current = activeCandId;
+  const conversationIdRef = useRef<string | null>(null);
+  conversationIdRef.current = conversationId;
+  const experimentsRef = useRef<ExperimentSummary[]>([]);
+  experimentsRef.current = experiments;
+  const isMountedRef = useRef(true);
   const detailRef = useRef<ExperimentDetail | null>(null);
   detailRef.current = detail;
   const detailsByExpIdRef = useRef<Record<string, ExperimentDetail>>({});
@@ -87,6 +92,7 @@ export default function App() {
       nextTab: "diff" | "runs",
       nextCandId: string | null,
       historyMode: "replace" | "push",
+      nextConvId?: string | null,
     ) => {
       if (
         capabilities.isMcpApp ||
@@ -97,6 +103,13 @@ export default function App() {
       }
       try {
         const url = new URL(window.location.href);
+        if (nextConvId !== undefined) {
+          if (nextConvId) {
+            url.searchParams.set("conversation_id", nextConvId);
+          } else {
+            url.searchParams.delete("conversation_id");
+          }
+        }
         if (nextExpId) {
           url.searchParams.set("experiment", nextExpId);
         } else {
@@ -135,15 +148,22 @@ export default function App() {
   }, []);
 
   const applyPayload = useCallback(
-    (payload: InitialStatePayload) => {
+    (
+      payload: InitialStatePayload,
+      opts?: { forceViewAll?: boolean; historyMode?: "replace" | "push"; syncConversation?: boolean },
+    ) => {
       setLoading(false);
+      const nextConvId =
+        payload.conversation_id !== undefined ? (payload.conversation_id ?? null) : conversationIdRef.current;
       if (payload.conversation_id !== undefined) {
-        setConversationId(payload.conversation_id ?? null);
+        conversationIdRef.current = nextConvId;
+        setConversationId(nextConvId);
       }
       if (payload.translation_configured !== undefined) {
         setTranslationConfigured(Boolean(payload.translation_configured));
       }
       const nextExps = payload.experiments ?? [];
+      experimentsRef.current = nextExps;
       setExperiments(nextExps);
       const nextTab: "diff" | "runs" =
         payload.tab === "runs" ? "runs" : payload.tab === "diff" ? "diff" : tabRef.current;
@@ -163,12 +183,12 @@ export default function App() {
         typeof window !== "undefined" &&
         window.location.protocol.startsWith("http") &&
         new URLSearchParams(window.location.search).has("experiment");
-      const isConversationScoped = Boolean(payload.conversation_id);
+      const isConversationScoped = Boolean(nextConvId);
       const nextViewAll =
         isConversationScoped &&
         nextExps.length > 1 &&
         nextTab === "diff" &&
-        (transport.capabilities.isMcpApp || !hasExplicitBrowserExp);
+        (Boolean(opts?.forceViewAll) || transport.capabilities.isMcpApp || !hasExplicitBrowserExp);
 
       tabRef.current = nextTab;
       activeExpRef.current = nextId;
@@ -182,7 +202,13 @@ export default function App() {
       if (nextDetail) {
         setDetailsByExpId((prev) => ({ ...prev, [nextDetail.experiment.id]: nextDetail }));
       }
-      syncBrowserUrl(nextViewAll ? null : nextId, nextTab, nextViewAll ? null : urlCand, "replace");
+      syncBrowserUrl(
+        nextViewAll ? null : nextId,
+        nextTab,
+        nextViewAll ? null : urlCand,
+        opts?.historyMode ?? "replace",
+        opts?.syncConversation ? nextConvId : undefined,
+      );
     },
     [syncBrowserUrl, transport.capabilities.isMcpApp],
   );
@@ -234,6 +260,13 @@ export default function App() {
   }, [transport, applyPayload, refreshActiveExperiment]);
 
   useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
     if (tab !== "diff" || !viewAllDiffs || experiments.length <= 1) return;
     const missing = experiments.filter(
       (exp) => !detailsByExpIdRef.current[exp.id] && !inflightExpIdsRef.current.has(exp.id),
@@ -245,12 +278,11 @@ export default function App() {
     }
     setLoadingExpIds(new Set(inflightExpIdsRef.current));
 
-    let cancelled = false;
     void Promise.all(
       missing.map(async (exp) => {
         try {
           const fetched = await transport.getExperiment(exp.id);
-          if (!cancelled) {
+          if (isMountedRef.current) {
             setDetailsByExpId((prev) => ({ ...prev, [exp.id]: fetched }));
             if (activeExpRef.current === exp.id && !detailRef.current) {
               detailRef.current = fetched;
@@ -261,16 +293,12 @@ export default function App() {
           // Ignore individual experiment fetch failure
         } finally {
           inflightExpIdsRef.current.delete(exp.id);
-          if (!cancelled) {
+          if (isMountedRef.current) {
             setLoadingExpIds(new Set(inflightExpIdsRef.current));
           }
         }
       }),
     );
-
-    return () => {
-      cancelled = true;
-    };
   }, [tab, viewAllDiffs, experiments, transport]);
 
   const pendingTranslationExpIds = useMemo(() => {
@@ -302,11 +330,34 @@ export default function App() {
     if (capabilities.isMcpApp || typeof window === "undefined") return;
     const onPopState = () => {
       const params = new URLSearchParams(window.location.search);
+      const urlConvId = params.get("conversation_id");
       const urlExpId = params.get("experiment");
       const urlTab: "diff" | "runs" = params.get("tab") === "runs" ? "runs" : "diff";
       const urlCandId = params.get("candidate");
+
+      if ((urlConvId ?? null) !== (conversationIdRef.current ?? null)) {
+        void transport
+          .getState(urlConvId, urlExpId)
+          .then((payload) => {
+            payload.tab = urlTab;
+            applyPayload(payload);
+          })
+          .catch(() => showToast("加载实验失败"));
+        return;
+      }
+
+      const nextViewAll =
+        Boolean(conversationIdRef.current) &&
+        experimentsRef.current.length > 1 &&
+        urlTab === "diff" &&
+        !urlExpId;
+      viewAllDiffsRef.current = nextViewAll;
+      setViewAllDiffs(nextViewAll);
       tabRef.current = urlTab;
       setTab(urlTab);
+      if (nextViewAll) {
+        return;
+      }
       if (urlExpId && urlExpId !== activeExpRef.current) {
         const reqSeq = ++expReqSeqRef.current;
         activeExpRef.current = urlExpId;
@@ -342,7 +393,7 @@ export default function App() {
     };
     window.addEventListener("popstate", onPopState);
     return () => window.removeEventListener("popstate", onPopState);
-  }, [capabilities.isMcpApp, transport, showToast]);
+  }, [capabilities.isMcpApp, transport, showToast, applyPayload]);
 
   const handleSelectExperiment = async (
     expId: string,
@@ -447,11 +498,11 @@ export default function App() {
     try {
       const scoped = await transport.getState(targetConvId, null);
       scoped.tab = "diff";
-      applyPayload(scoped);
-      if ((scoped.experiments?.length ?? 0) > 1) {
-        viewAllDiffsRef.current = true;
-        setViewAllDiffs(true);
-      }
+      applyPayload(scoped, {
+        forceViewAll: true,
+        historyMode: "push",
+        syncConversation: true,
+      });
     } catch {
       showToast("加载该会话改动失败");
     }

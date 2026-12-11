@@ -721,6 +721,11 @@ def test_browser_aggregated_conversation_diffs_and_run_jump() -> None:
         page.wait_for_selector('[data-testid="run-detail-view"]')
         assert f"experiment={exp1}" in page.url
 
+        # Browser Back restores the aggregated all-diffs view cleanly
+        page.go_back()
+        page.wait_for_selector('[data-testid="all-diffs-view"]')
+        assert "experiment=" not in page.url
+
         browser.close()
 
 
