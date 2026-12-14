@@ -11,12 +11,12 @@ export interface ParsedLink {
 const PROMPT_FILE_EXT_RE = /\.(md|markdown|txt|j2|jinja2?|mustache)$/i;
 const FILE_BASENAME_RE = /^[^/]+\.[A-Za-z0-9]{1,10}$/;
 
-function stripQueryAndHash(href: string): string {
-  return href.split(/[?#]/, 1)[0] ?? "";
+function normalizeHrefPath(href: string): string {
+  return (href.split(/[?#]/, 1)[0] ?? "").replace(/\/+$/, "");
 }
 
 function basenameFromHref(href: string): string | null {
-  const path = stripQueryAndHash(href).replace(/\/+$/, "");
+  const path = normalizeHrefPath(href);
   const seg = path.split("/").pop() ?? "";
   return FILE_BASENAME_RE.test(seg) ? seg : null;
 }
@@ -44,21 +44,17 @@ function formatHunkLink(link: ParsedLink, sectionLabel?: string | null): ParsedL
 }
 
 function matchesTargetFile(href: string, targetFile?: string | null): boolean {
-  const norm = targetFile?.trim().toLowerCase().replace(/^\/+/, "");
+  const norm = targetFile?.trim().toLowerCase().replace(/^\/+/, "").replace(/\/+$/, "");
   if (!norm) return false;
-  const hrefPath = stripQueryAndHash(href).toLowerCase();
-  if (hrefPath.endsWith(`/${norm}`) || hrefPath === norm) {
-    return true;
-  }
-  const base = norm.split("/").pop() ?? "";
-  return Boolean(base && hrefPath.endsWith(`/${base}`));
+  const hrefPath = normalizeHrefPath(href).toLowerCase();
+  return hrefPath === norm || hrefPath.endsWith(`/${norm}`);
 }
 
 function isPromptLikeLink(link: ParsedLink, targetFile?: string | null): boolean {
   if (matchesTargetFile(link.href, targetFile)) {
     return true;
   }
-  const hrefPath = stripQueryAndHash(link.href).toLowerCase();
+  const hrefPath = normalizeHrefPath(link.href).toLowerCase();
   const hay = `${link.text} ${link.href}`.toLowerCase();
   return (
     hay.includes("prompt") ||
@@ -77,7 +73,7 @@ export function extractMarkdownLinks(text: string): ParsedLink[] {
   const out: ParsedLink[] = [];
   for (const part of parseMarkdownLinks(text)) {
     if (part.kind === "link" && part.href) {
-      const m = /#L(\d+)(?:-L(\d+))?/i.exec(part.href);
+      const m = /#L(\d+)(?:C\d+)?(?:-L?(\d+)(?:C\d+)?)?/i.exec(part.href);
       out.push({
         text: part.text,
         href: part.href,
@@ -127,15 +123,19 @@ export function resolveHunkLinks(
 
   // Prompt hunk: first match explicit #L<n> line anchors within ±3 lines,
   // avoiding unrelated tool/schema files unless they match targetFile/prompt signals.
-  const hStart = hunk.before_start;
-  const hEnd = hunk.before_start + Math.max(1, hunk.before_count) - 1;
-  const lineMatched = rationaleLinks.filter((l) => {
-    if (l.lineStart === undefined) return false;
-    const ls = l.lineStart;
-    const le = l.lineEnd ?? ls;
-    if (!(le >= hStart - 3 && ls <= hEnd + 3)) return false;
-    return isPromptLikeLink(l, targetFile) || !isLikelyToolOrSchemaLink(l);
-  });
+  const hStart = hunk.before_start > 0 ? hunk.before_start : hunk.after_start;
+  const hEnd =
+    hunk.before_start > 0 ? hunk.before_start + Math.max(1, hunk.before_count) - 1 : hStart;
+  const lineMatched =
+    hStart > 0
+      ? rationaleLinks.filter((l) => {
+          if (l.lineStart === undefined) return false;
+          const ls = l.lineStart;
+          const le = l.lineEnd ?? ls;
+          if (!(le >= hStart - 3 && ls <= hEnd + 3)) return false;
+          return isPromptLikeLink(l, targetFile) || !isLikelyToolOrSchemaLink(l);
+        })
+      : [];
   if (lineMatched.length > 0) {
     const targetMatched = lineMatched.filter((l) => matchesTargetFile(l.href, targetFile));
     const chosen = targetMatched.length > 0 ? targetMatched : lineMatched;

@@ -115,4 +115,46 @@ describe("resolveHunkLinks", () => {
     );
     expect(links).toHaveLength(1);
   });
+
+  it("distinguishes same-basename files in different directories and tolerates trailing slashes", () => {
+    const rationaleLinks = extractMarkdownLinks(
+      "Compare [email SKILL.md](https://github.com/example/repo/blob/abc/skills/email/SKILL.md#L10) and [calendar SKILL.md](https://github.com/example/repo/blob/abc/skills/calendar/SKILL.md/#L10).",
+    );
+
+    const matched = resolveHunkLinks(
+      {
+        before_start: 10,
+        before_count: 1,
+        after_start: 10,
+        section_label: "Calendar",
+        note: null,
+      },
+      rationaleLinks,
+      1,
+      "skills/calendar/SKILL.md",
+    );
+    expect(matched.map((l) => l.text)).toEqual(["calendar SKILL.md"]);
+  });
+
+  it("parses GitHub column-qualified line anchors and uses after_start when before_start is 0", () => {
+    const rationaleLinks = extractMarkdownLinks(
+      "See [intro](https://github.com/example/repo/blob/abc/app/prompts/agent.md#L1-L2) and [new rule](https://github.com/example/repo/blob/abc/app/prompts/agent.md#L28C5-L37C12).",
+    );
+    expect(rationaleLinks[1]?.lineStart).toBe(28);
+    expect(rationaleLinks[1]?.lineEnd).toBe(37);
+
+    const matched = resolveHunkLinks(
+      {
+        before_start: 0,
+        before_count: 0,
+        after_start: 35,
+        section_label: "New Section",
+        note: null,
+      },
+      rationaleLinks,
+      2,
+      "app/prompts/agent.md",
+    );
+    expect(matched.map((l) => l.text)).toEqual(["new rule"]);
+  });
 });
