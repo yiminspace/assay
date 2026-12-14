@@ -7,6 +7,7 @@ import type {
   ReviewComment,
 } from "../types";
 import { parseMarkdownLinks } from "../lib/format";
+import { extractMarkdownLinks, resolveHunkLinks } from "../lib/hunkLinks";
 import { computeInlineDiff } from "../lib/inlineDiff";
 import { IconCheck, IconExternal, IconPlus, IconRefresh, IconX } from "./Icons";
 
@@ -15,69 +16,6 @@ interface ComposerAnchor {
   side: "before" | "after";
   lang: "zh" | "en";
   selectedQuote?: string;
-}
-
-interface ParsedLink {
-  text: string;
-  href: string;
-  lineStart?: number;
-  lineEnd?: number;
-}
-
-function extractRationaleLinks(rationale: string): ParsedLink[] {
-  const out: ParsedLink[] = [];
-  for (const part of parseMarkdownLinks(rationale)) {
-    if (part.kind === "link" && part.href) {
-      const m = /#L(\d+)(?:-L(\d+))?/i.exec(part.href);
-      out.push({
-        text: part.text,
-        href: part.href,
-        lineStart: m ? Number(m[1]) : undefined,
-        lineEnd: m ? Number(m[2] ?? m[1]) : undefined,
-      });
-    }
-  }
-  return out;
-}
-
-function matchLinksForHunk(hunk: DiffHunk, links: ParsedLink[], totalPromptHunks: number): ParsedLink[] {
-  if (links.length === 0) return [];
-  const isToolHunk = hunk.before_start === 0 && hunk.after_start === 0;
-  const labelLower = (hunk.section_label ?? "").toLowerCase();
-
-  if (isToolHunk) {
-    const matched = links.filter((l) => {
-      const hay = `${l.text} ${l.href}`.toLowerCase();
-      if (hay.includes("schema") || hay.includes("tool") || l.text.includes("工具")) {
-        return true;
-      }
-      const toolToken = labelLower.replace("工具 · ", "").split(".")[0]?.trim();
-      return Boolean(toolToken && toolToken.length >= 3 && hay.includes(toolToken));
-    });
-    return matched.slice(0, 2);
-  }
-
-  // Prompt hunk: first match explicit #L<n> line anchors within ±3 lines
-  const hStart = hunk.before_start;
-  const hEnd = hunk.before_start + Math.max(1, hunk.before_count) - 1;
-  const lineMatched = links.filter((l) => {
-    if (l.lineStart === undefined) return false;
-    const ls = l.lineStart;
-    const le = l.lineEnd ?? ls;
-    return le >= hStart - 3 && ls <= hEnd + 3;
-  });
-  if (lineMatched.length > 0) return lineMatched.slice(0, 2);
-
-  // If there's only one prompt hunk, attach prompt-related links directly to it
-  if (totalPromptHunks === 1) {
-    const promptLinks = links.filter((l) => {
-      const hay = `${l.text} ${l.href}`.toLowerCase();
-      return hay.includes("prompt") || hay.includes(".md") || l.text.includes("规则") || !hay.includes("schema");
-    });
-    return promptLinks.slice(0, 2);
-  }
-
-  return [];
 }
 
 interface DiffViewProps {
@@ -164,7 +102,7 @@ export function DiffView({
   }, [activeDiff]);
 
   const rationaleLinks = useMemo(
-    () => (activeDiff ? extractRationaleLinks(activeDiff.rationale) : []),
+    () => (activeDiff ? extractMarkdownLinks(activeDiff.rationale) : []),
     [activeDiff],
   );
 
@@ -402,7 +340,12 @@ export function DiffView({
                 ? "after"
                 : "before";
             const isToolHunk = hunk.before_start === 0 && hunk.after_start === 0;
-            const hunkLinks = matchLinksForHunk(hunk, rationaleLinks, promptHunkCount);
+            const hunkLinks = resolveHunkLinks(
+              hunk,
+              rationaleLinks,
+              promptHunkCount,
+              activeDiff.target_file,
+            );
             const hunkNote = hunk.note?.trim() || (inlineSingleRationale ? activeDiff.rationale.trim() : "");
             const locText = isToolHunk
               ? hunk.section_label || "工具 Schema"

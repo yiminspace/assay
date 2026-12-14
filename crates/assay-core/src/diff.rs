@@ -558,6 +558,81 @@ fn match_hunk_note(hunk: &DiffHunk, notes: &BTreeMap<String, String>) -> Option<
     None
 }
 
+fn tokenize_inline(text: &str) -> Vec<&str> {
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut tokens = Vec::new();
+    let mut i = 0usize;
+
+    while i < len {
+        let b = bytes[i];
+        if b == b'`' {
+            let mut j = i + 1;
+            let mut found = None;
+            while j < len && bytes[j] != b'\n' {
+                if bytes[j] == b'`' {
+                    if j > i + 1 {
+                        found = Some(j);
+                    }
+                    break;
+                }
+                j += 1;
+            }
+            if let Some(end) = found {
+                tokens.push(&text[i..=end]);
+                i = end + 1;
+                continue;
+            }
+            tokens.push(&text[i..i + 1]);
+            i += 1;
+        } else if b.is_ascii_alphanumeric() || b == b'_' {
+            let mut j = i + 1;
+            while j < len && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+                j += 1;
+            }
+            tokens.push(&text[i..j]);
+            i = j;
+        } else if b == b' ' || b == b'\t' {
+            let mut j = i + 1;
+            while j < len && (bytes[j] == b' ' || bytes[j] == b'\t') {
+                j += 1;
+            }
+            tokens.push(&text[i..j]);
+            i = j;
+        } else {
+            let ch_len = text[i..].chars().next().map_or(1, char::len_utf8);
+            tokens.push(&text[i..i + ch_len]);
+            i += ch_len;
+        }
+    }
+
+    tokens
+}
+
+fn smooth_inline_islands(segs: Vec<InlineSegment>, edit_kind: InlineSegKind) -> Vec<InlineSegment> {
+    if segs.len() < 3 {
+        return segs;
+    }
+    let mut out: Vec<InlineSegment> = Vec::with_capacity(segs.len());
+    for i in 0..segs.len() {
+        let cur = &segs[i];
+        let prev_matches = out.last().is_some_and(|p| p.kind == edit_kind);
+        let next_matches = segs.get(i + 1).is_some_and(|n| n.kind == edit_kind);
+        let kind = if cur.kind == InlineSegKind::Equal
+            && prev_matches
+            && next_matches
+            && !cur.text.contains('\n')
+            && cur.text.chars().count() <= 1
+        {
+            edit_kind
+        } else {
+            cur.kind
+        };
+        push_seg(&mut out, kind, &cur.text);
+    }
+    out
+}
+
 pub fn compute_inline_segments(
     before: &str,
     after: &str,
@@ -583,23 +658,77 @@ pub fn compute_inline_segments(
             Vec::new(),
         );
     }
+    if before == after {
+        return (
+            vec![InlineSegment {
+                kind: InlineSegKind::Equal,
+                text: before.to_string(),
+            }],
+            vec![InlineSegment {
+                kind: InlineSegKind::Equal,
+                text: after.to_string(),
+            }],
+        );
+    }
 
-    let diff = TextDiff::from_words(before, after);
+    let a = tokenize_inline(before);
+    let b = tokenize_inline(after);
+
+    let mut prefix = 0usize;
+    while prefix < a.len() && prefix < b.len() && a[prefix] == b[prefix] {
+        prefix += 1;
+    }
+    let mut suffix = 0usize;
+    while suffix < a.len() - prefix
+        && suffix < b.len() - prefix
+        && a[a.len() - 1 - suffix] == b[b.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+
     let mut left = Vec::new();
     let mut right = Vec::new();
 
-    for change in diff.iter_all_changes() {
-        let txt = change.value().to_string();
-        match change.tag() {
-            ChangeTag::Equal => {
-                push_seg(&mut left, InlineSegKind::Equal, &txt);
-                push_seg(&mut right, InlineSegKind::Equal, &txt);
+    if prefix > 0 {
+        let eq = a[..prefix].concat();
+        push_seg(&mut left, InlineSegKind::Equal, &eq);
+        push_seg(&mut right, InlineSegKind::Equal, &eq);
+    }
+
+    let mid_a = &a[prefix..a.len() - suffix];
+    let mid_b = &b[prefix..b.len() - suffix];
+
+    if mid_a.is_empty() {
+        if !mid_b.is_empty() {
+            push_seg(&mut right, InlineSegKind::Insert, &mid_b.concat());
+        }
+    } else if mid_b.is_empty() {
+        push_seg(&mut left, InlineSegKind::Delete, &mid_a.concat());
+    } else {
+        let diff = TextDiff::from_slices(mid_a, mid_b);
+        for change in diff.iter_all_changes() {
+            let txt = change.value();
+            match change.tag() {
+                ChangeTag::Equal => {
+                    push_seg(&mut left, InlineSegKind::Equal, txt);
+                    push_seg(&mut right, InlineSegKind::Equal, txt);
+                }
+                ChangeTag::Delete => push_seg(&mut left, InlineSegKind::Delete, txt),
+                ChangeTag::Insert => push_seg(&mut right, InlineSegKind::Insert, txt),
             }
-            ChangeTag::Delete => push_seg(&mut left, InlineSegKind::Delete, &txt),
-            ChangeTag::Insert => push_seg(&mut right, InlineSegKind::Insert, &txt),
         }
     }
-    (left, right)
+
+    if suffix > 0 {
+        let eq = a[a.len() - suffix..].concat();
+        push_seg(&mut left, InlineSegKind::Equal, &eq);
+        push_seg(&mut right, InlineSegKind::Equal, &eq);
+    }
+
+    (
+        smooth_inline_islands(left, InlineSegKind::Delete),
+        smooth_inline_islands(right, InlineSegKind::Insert),
+    )
 }
 
 fn push_seg(list: &mut Vec<InlineSegment>, kind: InlineSegKind, text: &str) {
@@ -1069,5 +1198,69 @@ mod tests {
                 .unwrap_or_default()
                 .contains("device_action")
         }));
+    }
+
+    #[test]
+    fn inline_segments_treat_clause_insertion_after_word_as_pure_insert_without_false_delete() {
+        let before = "The operation runs on a dedicated executor and returns a terminal report.";
+        let after = "The operation runs on a dedicated executor, directly receives session files bound to the current task for sharing, attaching, or publishing, and returns a terminal report.";
+        let (left, right) = compute_inline_segments(before, after);
+
+        let left_text: String = left.iter().map(|s| s.text.as_str()).collect();
+        let right_text: String = right.iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(left_text, before);
+        assert_eq!(right_text, after);
+
+        assert!(
+            left.iter().all(|s| s.kind == InlineSegKind::Equal),
+            "expected no false delete highlight on unchanged word before comma, got {left:?}"
+        );
+        let right_pairs: Vec<(InlineSegKind, &str)> =
+            right.iter().map(|s| (s.kind, s.text.as_str())).collect();
+        assert_eq!(
+            right_pairs,
+            vec![
+                (
+                    InlineSegKind::Equal,
+                    "The operation runs on a dedicated executor",
+                ),
+                (
+                    InlineSegKind::Insert,
+                    ", directly receives session files bound to the current task for sharing, attaching, or publishing,",
+                ),
+                (InlineSegKind::Equal, " and returns a terminal report."),
+            ]
+        );
+    }
+
+    #[test]
+    fn inline_segments_keep_backtick_code_atomic_and_smooth_phrase_replacements() {
+        let before = "Use `run_task` for old message prompt.";
+        let after = "Use `run_task`, or `fallback_task`, for short concise prompt.";
+        let (left, right) = compute_inline_segments(before, after);
+
+        let left_text: String = left.iter().map(|s| s.text.as_str()).collect();
+        let right_text: String = right.iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(left_text, before);
+        assert_eq!(right_text, after);
+
+        assert!(
+            left.iter()
+                .any(|s| s.kind == InlineSegKind::Equal && s.text.contains("`run_task`"))
+        );
+        assert!(
+            left.iter()
+                .any(|s| s.kind == InlineSegKind::Delete && s.text == "old message")
+        );
+        assert!(
+            right
+                .iter()
+                .any(|s| s.kind == InlineSegKind::Insert && s.text == ", or `fallback_task`,")
+        );
+        assert!(
+            right
+                .iter()
+                .any(|s| s.kind == InlineSegKind::Insert && s.text == "short concise")
+        );
     }
 }
