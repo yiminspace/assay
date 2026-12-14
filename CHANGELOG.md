@@ -31,3 +31,5 @@ All notable changes to Assay will be documented in this file.
 - Split long single-line or multi-sentence hunks along English sentence-diff boundaries before translation so shared prose is translated once and reused identically on both sides, eliminating cross-side drift and hallucinated clauses.
 - Remove shared-process `last_conversation_id` fallback in `McpServer::tool_get_state` so concurrent IDE conversations sharing one `assay mcp` process never hijack another conversation's side panel.
 - Default MCP App `open_assay` updates and experiment switches to the current `adopted_candidate_id` (`待落码`) instead of staying pinned on an older previously viewed candidate.
+- Prefer per-hunk note links over candidate-level `rationale` links in Diff hunk headers (and tighten prompt-hunk fallback matching so unrelated tool/code links are not attached to prompt hunks).
+- Tokenize punctuation separately from words (while keeping backtick code spans atomic and smoothing single-char islands) in `compute_inline_segments` so pure clause insertions after a word (e.g. `executor` → `executor, ...`) no longer highlight the unchanged word as deleted.
