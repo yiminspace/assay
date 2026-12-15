@@ -410,6 +410,25 @@ def test_browser_diff_translation_runs_and_inline_comment() -> None:
         page.click('[data-testid="toggle-orig-hunk_1"]')
         page.wait_for_selector('[data-testid="orig-drawer-hunk_1"]')
 
+        # Global one-click collapse/expand all original English drawers across all hunks
+        toggle_all = page.locator('[data-testid="toggle-all-orig"]')
+        assert toggle_all.inner_text() == "收起全部原文"
+        toggle_all.click()
+        assert toggle_all.inner_text() == "展开全部原文"
+        assert page.locator('[data-testid^="orig-drawer-"]').count() == 0
+        # Re-expanding one hunk switches global button back to collapse-all; clicking collapses it too
+        page.click('[data-testid="toggle-orig-hunk_1"]')
+        page.wait_for_selector('[data-testid="orig-drawer-hunk_1"]')
+        assert toggle_all.inner_text() == "收起全部原文"
+        toggle_all.click()
+        assert page.locator('[data-testid^="orig-drawer-"]').count() == 0
+        assert toggle_all.inner_text() == "展开全部原文"
+        # Expanding all restores every original drawer
+        toggle_all.click()
+        page.wait_for_selector('[data-testid="orig-drawer-hunk_1"]')
+        page.wait_for_selector('[data-testid="orig-drawer-hunk_3"]')
+        assert toggle_all.inner_text() == "收起全部原文"
+
         # Verify narrow multi-experiment switcher opens cleanly scoped to this chat
         page.click('[data-testid="exp-switcher-btn"]')
         page.wait_for_selector('[data-testid="exp-switcher-menu"]')
@@ -707,6 +726,17 @@ def test_browser_aggregated_conversation_diffs_and_run_jump() -> None:
         assert "全部改动" in page.locator('[data-testid="exp-switcher-btn"]').inner_text()
         overflow = page.evaluate("() => document.documentElement.scrollWidth - window.innerWidth")
         assert overflow <= 1, f"horizontal overflow in aggregated diff view: {overflow}px"
+
+        # One-click collapse-all-originals collapses all drawers across aggregated experiments
+        toggle_all = page.locator('[data-testid="toggle-all-orig"]')
+        toggle_all.wait_for()
+        assert page.locator('[data-testid^="orig-drawer-"]').count() > 0
+        toggle_all.click()
+        assert page.locator('[data-testid^="orig-drawer-"]').count() == 0
+        assert toggle_all.inner_text() == "展开全部原文"
+        toggle_all.click()
+        assert page.locator('[data-testid^="orig-drawer-"]').count() > 0
+        assert toggle_all.inner_text() == "收起全部原文"
 
         # Ad-hoc replay experiment is tucked into collapsible group until expanded
         toggle = page.locator('[data-testid="agg-replays-toggle"]')
