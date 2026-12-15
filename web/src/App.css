@@ -329,6 +329,17 @@ body,
   color: var(--fg);
 }
 
+.as-orig-all-btn.is-active {
+  background: var(--sel-bg);
+  border-color: var(--acc);
+  color: var(--fg);
+}
+
+.as-shell.is-narrow .as-orig-all-btn {
+  font-size: 11.5px;
+  padding: 3px 7px;
+}
+
 .as-context-bar {
   display: flex;
   align-items: center;

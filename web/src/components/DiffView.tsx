@@ -9,6 +9,11 @@ import type {
 import { parseMarkdownLinks } from "../lib/format";
 import { extractMarkdownLinks, resolveHunkLinks } from "../lib/hunkLinks";
 import { computeInlineDiff } from "../lib/inlineDiff";
+import {
+  isOriginalCollapsed,
+  originalCollapseKey,
+  type OriginalCollapseState,
+} from "../lib/originalCollapse";
 import { IconCheck, IconExternal, IconPlus, IconRefresh, IconX } from "./Icons";
 
 interface ComposerAnchor {
@@ -31,6 +36,8 @@ interface DiffViewProps {
   isWide: boolean;
   bilingualWide: boolean;
   translationConfigured: boolean;
+  originalCollapse: OriginalCollapseState;
+  onToggleHunkOriginal: (key: string) => void;
   onToggleBilingualWide: () => void;
   onRetryTranslation: () => void;
   onOpenLink: (url: string) => void;
@@ -47,6 +54,7 @@ interface DiffViewProps {
 }
 
 export function DiffView({
+  experimentId,
   diffs,
   selectedCandidateId,
   adoptedCandidateId,
@@ -58,14 +66,14 @@ export function DiffView({
   isWide,
   bilingualWide,
   translationConfigured,
+  originalCollapse,
+  onToggleHunkOriginal,
   onToggleBilingualWide,
   onRetryTranslation,
   onOpenLink,
   onSubmitComment,
   onDeleteComment,
 }: DiffViewProps) {
-  // English original is EXPANDED by default; track only explicitly collapsed hunks.
-  const [collapsedOriginal, setCollapsedOriginal] = useState<Record<string, boolean>>({});
   const [expandedLargeHunks, setExpandedLargeHunks] = useState<Record<string, boolean>>({});
   const [composerAnchor, setComposerAnchor] = useState<ComposerAnchor | null>(null);
   const [draftText, setDraftText] = useState("");
@@ -328,7 +336,8 @@ export function DiffView({
         <div className="as-hunks">
           {activeDiff.hunks.map((hunk, hunkIdx) => {
             const hasZh = hunk.translation_status === "ready";
-            const showOrig = !collapsedOriginal[hunk.hunk_id];
+            const origKey = originalCollapseKey(experimentId, activeDiff.candidate_id, hunk.hunk_id);
+            const showOrig = !isOriginalCollapsed(originalCollapse, origKey);
             const isComposing = composerAnchor?.hunkId === hunk.hunk_id;
             const hunkReviews = candidateReviews.filter((r) => r.hunk_id === hunk.hunk_id);
             const zhInline = zhSegmentsByHunk.get(hunk.hunk_id) ?? {
@@ -415,17 +424,12 @@ export function DiffView({
                           重试译文
                         </button>
                       )}
-                      {hasZh && !(isWide && bilingualWide) && (
+                      {hasZh && (!showOrig || !(isWide && bilingualWide)) && (
                         <button
                           type="button"
                           className="as-mini-btn"
                           data-testid={`toggle-orig-${hunk.hunk_id}`}
-                          onClick={() =>
-                            setCollapsedOriginal((prev) => ({
-                              ...prev,
-                              [hunk.hunk_id]: !prev[hunk.hunk_id],
-                            }))
-                          }
+                          onClick={() => onToggleHunkOriginal(origKey)}
                         >
                           {showOrig ? "收起原文" : "展开原文"}
                         </button>
@@ -440,7 +444,7 @@ export function DiffView({
                   )}
 
                   <div className={`as-hunk-body-wrap ${isClamped ? "is-clamped" : ""}`}>
-                    {isWide && bilingualWide && hasZh ? (
+                    {isWide && bilingualWide && hasZh && showOrig ? (
                       <div className="as-bilingual-grid" data-testid="bilingual-grid">
                         <div className="as-diff-col">
                           <div className="as-col-label">中文译文</div>

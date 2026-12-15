@@ -1,4 +1,3 @@
-import { useEffect, useState } from "react";
 import type {
   DiffHunk,
   ExperimentDetail,
@@ -6,6 +5,7 @@ import type {
   HostCapabilities,
 } from "../types";
 import { isAdhocReplayDetail, summarizeRunBadge } from "../lib/allDiffs";
+import type { OriginalCollapseState } from "../lib/originalCollapse";
 import { DiffView } from "./DiffView";
 import { IconChevronDown } from "./Icons";
 
@@ -13,12 +13,17 @@ interface AllDiffsViewProps {
   experiments: ExperimentSummary[];
   detailsByExpId: Record<string, ExperimentDetail>;
   loadingExpIds: Set<string>;
-  selectionResetKey?: number;
+  selectedCandByExp: Record<string, string>;
+  onSelectCandForExp: (experimentId: string, candidateId: string | null) => void;
+  secondaryExpanded: boolean;
+  onToggleSecondaryExpanded: () => void;
   queuedReviewIds: Set<string>;
   capabilities: HostCapabilities;
   isWide: boolean;
   bilingualWide: boolean;
   translationConfigured: boolean;
+  originalCollapse: OriginalCollapseState;
+  onToggleHunkOriginal: (key: string) => void;
   onToggleBilingualWide: () => void;
   onRetryTranslation: (experimentId: string) => void;
   onOpenLink: (url: string) => void;
@@ -46,12 +51,17 @@ export function AllDiffsView({
   experiments,
   detailsByExpId,
   loadingExpIds,
-  selectionResetKey,
+  selectedCandByExp,
+  onSelectCandForExp,
+  secondaryExpanded,
+  onToggleSecondaryExpanded,
   queuedReviewIds,
   capabilities,
   isWide,
   bilingualWide,
   translationConfigured,
+  originalCollapse,
+  onToggleHunkOriginal,
   onToggleBilingualWide,
   onRetryTranslation,
   onOpenLink,
@@ -63,12 +73,6 @@ export function AllDiffsView({
   onSubmitComment,
   onDeleteComment,
 }: AllDiffsViewProps) {
-  const [selectedCandByExp, setSelectedCandByExp] = useState<Record<string, string>>({});
-  const [secondaryExpanded, setSecondaryExpanded] = useState(false);
-
-  useEffect(() => {
-    setSelectedCandByExp({});
-  }, [selectionResetKey]);
 
   const loadedWithDiffs: Array<{ summary: ExperimentSummary; detail: ExperimentDetail }> = [];
   for (const summary of experiments) {
@@ -170,16 +174,9 @@ export function AllDiffsView({
           diffs={detail.diffs}
           selectedCandidateId={selectedCand}
           adoptedCandidateId={discarded ? null : adoptedId}
-          onSelectCandidate={(candId) =>
-            setSelectedCandByExp((prev) => ({ ...prev, [summary.id]: candId }))
-          }
+          onSelectCandidate={(candId) => onSelectCandForExp(summary.id, candId)}
           onAdoptCandidate={(candId) => {
-            setSelectedCandByExp((prev) => {
-              if (!(summary.id in prev)) return prev;
-              const next = { ...prev };
-              delete next[summary.id];
-              return next;
-            });
+            onSelectCandForExp(summary.id, null);
             onAdoptCandidate(summary.id, candId);
           }}
           reviews={detail.reviews}
@@ -188,6 +185,8 @@ export function AllDiffsView({
           isWide={isWide}
           bilingualWide={bilingualWide}
           translationConfigured={translationConfigured}
+          originalCollapse={originalCollapse}
+          onToggleHunkOriginal={onToggleHunkOriginal}
           onToggleBilingualWide={onToggleBilingualWide}
           onRetryTranslation={() => onRetryTranslation(summary.id)}
           onOpenLink={onOpenLink}
@@ -225,7 +224,7 @@ export function AllDiffsView({
               className={`as-agg-replay-toggle ${showSecondary ? "is-open" : ""}`}
               data-testid="agg-replays-toggle"
               aria-expanded={showSecondary}
-              onClick={() => setSecondaryExpanded((v) => !v)}
+              onClick={onToggleSecondaryExpanded}
             >
               <IconChevronDown />
               <span>{secondaryLabel}</span>

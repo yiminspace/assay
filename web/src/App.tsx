@@ -9,6 +9,15 @@ import type {
 } from "./types";
 import { createTransport } from "./lib/transport";
 import { partitionExperimentsForTree } from "./lib/candidateTree";
+import {
+  INITIAL_ORIGINAL_COLLAPSE_STATE,
+  areAllOriginalsCollapsed,
+  collectAggregatedTranslatedHunkKeys,
+  collectDiffTranslatedHunkKeys,
+  toggleAllOriginals,
+  toggleSingleOriginal,
+  type OriginalCollapseState,
+} from "./lib/originalCollapse";
 import { AllDiffsView } from "./components/AllDiffsView";
 import { DiffView } from "./components/DiffView";
 import { ExperimentTreeMenu } from "./components/ExperimentTreeMenu";
@@ -29,10 +38,14 @@ export default function App() {
   });
   const [detail, setDetail] = useState<ExperimentDetail | null>(null);
   const [detailsByExpId, setDetailsByExpId] = useState<Record<string, ExperimentDetail>>({});
-  const [payloadGeneration, setPayloadGeneration] = useState(0);
+  const [selectedCandByExp, setSelectedCandByExp] = useState<Record<string, string>>({});
+  const [secondaryExpanded, setSecondaryExpanded] = useState(false);
   const [loadingExpIds, setLoadingExpIds] = useState<Set<string>>(() => new Set());
   const [viewAllDiffs, setViewAllDiffs] = useState(false);
   const [translationConfigured, setTranslationConfigured] = useState(true);
+  const [originalCollapse, setOriginalCollapse] = useState<OriginalCollapseState>(
+    INITIAL_ORIGINAL_COLLAPSE_STATE,
+  );
   const [tab, setTab] = useState<"diff" | "runs">("diff");
   const [loading, setLoading] = useState(true);
   const [toast, setToast] = useState<string | null>(null);
@@ -219,7 +232,7 @@ export default function App() {
       setActiveCandId(resolvedCand);
       setDetail(nextDetail);
       setViewAllDiffs(nextViewAll);
-      setPayloadGeneration((g) => g + 1);
+      setSelectedCandByExp({});
       if (nextDetail) {
         bumpExpDetailSeq(nextDetail.experiment.id);
         setDetailsByExpId((prev) => ({ ...prev, [nextDetail.experiment.id]: nextDetail }));
@@ -819,6 +832,51 @@ export default function App() {
   );
   const canAggregateDiffs = Boolean(conversationId) && experiments.length > 1;
   const isAggregatedDiff = tab === "diff" && viewAllDiffs && canAggregateDiffs;
+  const visibleTranslatedHunkKeys = useMemo(() => {
+    if (loading || tab !== "diff") return [];
+    if (isAggregatedDiff) {
+      return collectAggregatedTranslatedHunkKeys(
+        experiments,
+        detailsByExpId,
+        selectedCandByExp,
+        secondaryExpanded,
+      );
+    }
+    if (!detail) return [];
+    return collectDiffTranslatedHunkKeys(detail.experiment.id, detail.diffs, activeCandId);
+  }, [
+    loading,
+    tab,
+    isAggregatedDiff,
+    experiments,
+    detailsByExpId,
+    selectedCandByExp,
+    secondaryExpanded,
+    detail,
+    activeCandId,
+  ]);
+  const allOriginalsCollapsed = areAllOriginalsCollapsed(
+    originalCollapse,
+    visibleTranslatedHunkKeys,
+  );
+  const showToggleAllOriginal = visibleTranslatedHunkKeys.length > 0;
+  const handleToggleHunkOriginal = useCallback((key: string) => {
+    setOriginalCollapse((prev) => toggleSingleOriginal(prev, key));
+  }, []);
+  const handleToggleAllOriginals = useCallback(() => {
+    setOriginalCollapse((prev) => toggleAllOriginals(prev, visibleTranslatedHunkKeys));
+  }, [visibleTranslatedHunkKeys]);
+  const handleSelectCandForExp = useCallback((expId: string, candId: string | null) => {
+    setSelectedCandByExp((prev) => {
+      if (candId === null) {
+        if (!(expId in prev)) return prev;
+        const next = { ...prev };
+        delete next[expId];
+        return next;
+      }
+      return { ...prev, [expId]: candId };
+    });
+  }, []);
   const showNarrowSwitcher =
     experiments.length > 1 ||
     (experiments.length === 1 &&
@@ -904,6 +962,18 @@ export default function App() {
         </div>
 
         <div className="as-topbar-right">
+          {showToggleAllOriginal && (
+            <button
+              type="button"
+              className={`as-mode-btn as-orig-all-btn ${allOriginalsCollapsed ? "is-active" : ""}`}
+              data-testid="toggle-all-orig"
+              aria-pressed={allOriginalsCollapsed}
+              onClick={handleToggleAllOriginals}
+              title={allOriginalsCollapsed ? "一键展开全部英文原文" : "一键收起全部英文原文"}
+            >
+              {allOriginalsCollapsed ? "展开全部原文" : "收起全部原文"}
+            </button>
+          )}
           <div className="as-tab-switch" role="tablist" aria-label="View mode">
             <button
               type="button"
@@ -994,12 +1064,17 @@ export default function App() {
               experiments={experiments}
               detailsByExpId={detailsByExpId}
               loadingExpIds={loadingExpIds}
-              selectionResetKey={payloadGeneration}
+              selectedCandByExp={selectedCandByExp}
+              onSelectCandForExp={handleSelectCandForExp}
+              secondaryExpanded={secondaryExpanded}
+              onToggleSecondaryExpanded={() => setSecondaryExpanded((v) => !v)}
               queuedReviewIds={queuedReviewIds}
               capabilities={capabilities}
               isWide={isWide}
               bilingualWide={bilingualWide}
               translationConfigured={translationConfigured}
+              originalCollapse={originalCollapse}
+              onToggleHunkOriginal={handleToggleHunkOriginal}
               onToggleBilingualWide={() => setBilingualWide((v) => !v)}
               onRetryTranslation={(eid) => void handleRetryTranslation(eid)}
               onOpenLink={(url) => void transport.openLink(url)}
@@ -1034,6 +1109,8 @@ export default function App() {
               isWide={isWide}
               bilingualWide={bilingualWide}
               translationConfigured={translationConfigured}
+              originalCollapse={originalCollapse}
+              onToggleHunkOriginal={handleToggleHunkOriginal}
               onToggleBilingualWide={() => setBilingualWide((v) => !v)}
               onRetryTranslation={() => void handleRetryTranslation()}
               onOpenLink={(url) => void transport.openLink(url)}
