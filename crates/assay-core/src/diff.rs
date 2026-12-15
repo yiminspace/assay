@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -7,8 +7,8 @@ use similar::{ChangeTag, TextDiff};
 
 use crate::canonical::{apply_candidate_patch, extract_prompt_text};
 use crate::models::{
-    Candidate, CandidateDiffView, CanonicalRequest, DiffHunk, InlineSegKind, InlineSegment,
-    TranslationEntry, TranslationStatus,
+    ApiKind, Candidate, CandidateDiffView, CanonicalRequest, DiffHunk, InlineSegKind,
+    InlineSegment, TranslationEntry, TranslationStatus,
 };
 
 pub fn compute_hunk_hash(before: &str, after: &str) -> String {
@@ -536,6 +536,337 @@ fn compute_tool_schema_hunks(
     (hunks, added, removed)
 }
 
+fn get_dot_path<'a>(target: &'a Value, path: &str) -> Option<&'a Value> {
+    let mut cursor = target;
+    for seg in path.split('.').filter(|s| !s.is_empty()) {
+        cursor = match cursor {
+            Value::Array(arr) => arr.get(seg.parse::<usize>().ok()?)?,
+            Value::Object(obj) => obj.get(seg)?,
+            _ => return None,
+        };
+    }
+    Some(cursor)
+}
+
+fn parse_message_path(path: &str) -> Option<(&'static str, usize, Vec<&str>)> {
+    let mut parts = path.split('.').filter(|s| !s.is_empty());
+    let root = match parts.next()? {
+        "input" => "input",
+        "messages" => "messages",
+        _ => return None,
+    };
+    let idx = parts.next()?.parse::<usize>().ok()?;
+    let sub: Vec<&str> = parts.collect();
+    // Require at least one field segment beneath the message item (e.g. `input.7.output`).
+    if sub.is_empty() {
+        return None;
+    }
+    Some((root, idx, sub))
+}
+
+fn canonical_message_path(body: &Value, root: &str, idx: usize, sub: &[&str]) -> String {
+    let mut cursor = body
+        .get(root)
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.get(idx));
+    let mut out = Vec::with_capacity(sub.len() + 2);
+    out.push(root.to_string());
+    out.push(idx.to_string());
+    for seg in sub {
+        match cursor {
+            Some(Value::Array(arr)) => {
+                if let Ok(n) = seg.parse::<usize>() {
+                    out.push(n.to_string());
+                    cursor = arr.get(n);
+                } else {
+                    out.push((*seg).to_string());
+                    cursor = None;
+                }
+            }
+            Some(Value::Object(obj)) => {
+                out.push((*seg).to_string());
+                cursor = obj.get(*seg);
+            }
+            _ => {
+                out.push((*seg).to_string());
+                cursor = None;
+            }
+        }
+    }
+    out.join(".")
+}
+
+fn is_prompt_content_subpath(sub: &[&str]) -> bool {
+    match sub {
+        ["content"] => true,
+        ["content", idx] | ["content", idx, "text"] => idx.parse::<usize>().is_ok(),
+        _ => false,
+    }
+}
+
+fn message_role_at<'a>(body: &'a Value, root: &str, idx: usize) -> Option<&'a str> {
+    body.get(root)
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.get(idx))
+        .and_then(|msg| msg.get("role"))
+        .and_then(Value::as_str)
+}
+
+fn is_prompt_covered_message_edit(
+    api_kind: ApiKind,
+    before_body: &Value,
+    patched_body: &Value,
+    root: &str,
+    before_idx: usize,
+    patched_idx: Option<usize>,
+    sub: &[&str],
+) -> bool {
+    if api_kind != ApiKind::Chat || root != "messages" || !is_prompt_content_subpath(sub) {
+        return false;
+    }
+    let patched_item_exists = patched_idx
+        .and_then(|idx| {
+            patched_body
+                .get("messages")
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.get(idx))
+        })
+        .is_some();
+    if patched_item_exists {
+        matches!(
+            patched_idx.and_then(|idx| message_role_at(patched_body, "messages", idx)),
+            Some("system" | "developer")
+        )
+    } else {
+        matches!(
+            message_role_at(before_body, "messages", before_idx),
+            Some("system" | "developer")
+        )
+    }
+}
+
+fn track_index_after_body_del(root: &str, idx: usize, body_del: &[String]) -> Option<usize> {
+    let mut cur = idx;
+    for del_path in body_del {
+        let segs: Vec<&str> = del_path.split('.').filter(|s| !s.is_empty()).collect();
+        if segs.first().copied() != Some(root) {
+            continue;
+        }
+        match segs.len() {
+            1 => return None,
+            2 => {
+                if let Ok(del_idx) = segs[1].parse::<usize>() {
+                    if del_idx == cur {
+                        return None;
+                    }
+                    if del_idx < cur {
+                        cur -= 1;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Some(cur)
+}
+
+fn find_responses_tool_name_for_call_id<'a>(body: &'a Value, call_id: &str) -> Option<&'a str> {
+    body.get("input")
+        .and_then(Value::as_array)?
+        .iter()
+        .find(|item| {
+            item.get("type").and_then(Value::as_str) == Some("function_call")
+                && item.get("call_id").and_then(Value::as_str) == Some(call_id)
+        })
+        .and_then(|item| item.get("name").and_then(Value::as_str))
+}
+
+fn find_chat_tool_name_for_call_id<'a>(body: &'a Value, call_id: &str) -> Option<&'a str> {
+    body.get("messages")
+        .and_then(Value::as_array)?
+        .iter()
+        .filter_map(|msg| msg.get("tool_calls").and_then(Value::as_array))
+        .flatten()
+        .find(|tc| tc.get("id").and_then(Value::as_str) == Some(call_id))
+        .and_then(|tc| {
+            tc.get("function")
+                .and_then(|f| f.get("name"))
+                .or_else(|| tc.get("name"))
+                .and_then(Value::as_str)
+        })
+}
+
+fn describe_message_path_label(body: &Value, path: &str) -> String {
+    let Some((root, idx, _)) = parse_message_path(path) else {
+        return format!("消息字段 · {path}");
+    };
+    let Some(item) = body
+        .get(root)
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.get(idx))
+    else {
+        return format!("消息字段 · {path}");
+    };
+
+    if root == "input" {
+        match item.get("type").and_then(Value::as_str) {
+            Some("function_call_output") => {
+                if let Some(call_id) = item.get("call_id").and_then(Value::as_str)
+                    && let Some(tool_name) = find_responses_tool_name_for_call_id(body, call_id)
+                {
+                    return format!("工具回执 · {tool_name} ({path})");
+                }
+                return format!("工具回执 · {path}");
+            }
+            Some("function_call") => {
+                if let Some(tool_name) = item.get("name").and_then(Value::as_str) {
+                    return format!("工具调用 · {tool_name} ({path})");
+                }
+                return format!("工具调用 · {path}");
+            }
+            _ => {}
+        }
+    }
+
+    match item.get("role").and_then(Value::as_str) {
+        Some("tool") => {
+            let tool_name = item
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    item.get("tool_call_id")
+                        .and_then(Value::as_str)
+                        .and_then(|cid| find_chat_tool_name_for_call_id(body, cid))
+                });
+            if let Some(name) = tool_name {
+                format!("工具回执 · {name} ({path})")
+            } else {
+                format!("工具回执 · {path}")
+            }
+        }
+        Some("user") => format!("用户消息 · {path}"),
+        Some("assistant") => format!("助手消息 · {path}"),
+        Some("system" | "developer") => format!("系统消息 · {path}"),
+        _ => format!("消息字段 · {path}"),
+    }
+}
+
+fn extract_textual_diff_pair(
+    before: Option<&Value>,
+    after: Option<&Value>,
+) -> Option<(String, String)> {
+    match (before, after) {
+        (Some(Value::String(a)), Some(Value::String(b))) => Some((a.clone(), b.clone())),
+        (None | Some(Value::Null), Some(Value::String(b))) => Some((String::new(), b.clone())),
+        (Some(Value::String(a)), None | Some(Value::Null)) => Some((a.clone(), String::new())),
+        _ => None,
+    }
+}
+
+fn compute_body_message_hunks(
+    base: &CanonicalRequest,
+    patched: &CanonicalRequest,
+    candidate: &Candidate,
+    translations: &HashMap<String, TranslationEntry>,
+    start_index: usize,
+) -> (Vec<DiffHunk>, usize, usize, HashSet<String>) {
+    let mut hunks = Vec::new();
+    let mut added = 0usize;
+    let mut removed = 0usize;
+    let mut handled_keys = HashSet::new();
+
+    // `apply_candidate_patch` runs `instructions`/`instructions_replace`/`input_text` BEFORE `body_set`.
+    // Compare `body_set` paths against that pre-`body_set` state so prepended system messages do not
+    // misalign indices against `base.body`.
+    let has_message_body_set = candidate
+        .patch
+        .body_set
+        .keys()
+        .any(|k| parse_message_path(k).is_some());
+    if !has_message_body_set {
+        return (hunks, added, removed, handled_keys);
+    }
+
+    let pre_body_set_req = if candidate.patch.instructions.is_some()
+        || !candidate.patch.instructions_replace.is_empty()
+        || candidate.patch.input_text.is_some()
+    {
+        let mut pre_patch = candidate.patch.clone();
+        pre_patch.body_set.clear();
+        pre_patch.body_del.clear();
+        apply_candidate_patch(base, &pre_patch).unwrap_or_else(|_| base.clone())
+    } else {
+        base.clone()
+    };
+
+    // Deduplicate equivalent dot-path aliases (e.g. `.input.2.output`, `input.02.output`,
+    // `input.2.output`) while keeping the last key in BTreeMap order to match `apply_candidate_patch`.
+    let mut grouped: BTreeMap<String, (String, Vec<String>)> = BTreeMap::new();
+    for raw_path in candidate.patch.body_set.keys() {
+        let Some((root, idx, sub)) = parse_message_path(raw_path) else {
+            continue;
+        };
+        let canonical = canonical_message_path(&pre_body_set_req.body, root, idx, &sub);
+        let entry = grouped
+            .entry(canonical)
+            .or_insert_with(|| (raw_path.clone(), Vec::new()));
+        entry.0 = raw_path.clone();
+        entry.1.push(raw_path.clone());
+    }
+
+    for (canonical, (_effective_raw, alias_keys)) in grouped {
+        let Some((root, idx, sub)) = parse_message_path(&canonical) else {
+            continue;
+        };
+        let patched_idx = track_index_after_body_del(root, idx, &candidate.patch.body_del);
+        if is_prompt_covered_message_edit(
+            base.api_kind,
+            &pre_body_set_req.body,
+            &patched.body,
+            root,
+            idx,
+            patched_idx,
+            &sub,
+        ) {
+            handled_keys.extend(alias_keys);
+            continue;
+        }
+        let before_val = get_dot_path(&pre_body_set_req.body, &canonical);
+        let patched_path =
+            patched_idx.map(|p_idx| canonical_message_path(&patched.body, root, p_idx, &sub));
+        let after_val = patched_path
+            .as_deref()
+            .and_then(|p| get_dot_path(&patched.body, p));
+        let Some((before_str, after_str)) = extract_textual_diff_pair(before_val, after_val) else {
+            continue;
+        };
+        handled_keys.extend(alias_keys);
+        if before_str == after_str {
+            continue;
+        }
+        let label = if let Some(ref p_path) = patched_path
+            && get_dot_path(&patched.body, p_path).is_some()
+        {
+            describe_message_path_label(&patched.body, p_path)
+        } else {
+            describe_message_path_label(&pre_body_set_req.body, &canonical)
+        };
+        push_tool_field_hunks(
+            &mut hunks,
+            &mut added,
+            &mut removed,
+            translations,
+            start_index,
+            label,
+            before_str,
+            after_str,
+        );
+    }
+
+    (hunks, added, removed, handled_keys)
+}
+
 fn is_positional_meta_key(key: &str) -> bool {
     if key.chars().all(|c| c.is_ascii_digit()) {
         return true;
@@ -891,6 +1222,13 @@ pub fn build_candidate_diff_view_against(
     added_lines += tool_added;
     removed_lines += tool_removed;
 
+    // Diff textual message/tool-output body_set edits (e.g. `input.7.output`, `messages.3.content`) into hunks
+    let (msg_hunks, msg_added, msg_removed, handled_msg_keys) =
+        compute_body_message_hunks(base, &patched, candidate, translations, hunks.len());
+    hunks.extend(msg_hunks);
+    added_lines += msg_added;
+    removed_lines += msg_removed;
+
     let normalized_target_file = candidate
         .patch
         .target_file
@@ -941,8 +1279,8 @@ pub fn build_candidate_diff_view_against(
 
     let mut other_changes = Vec::new();
     for (k, v) in &candidate.patch.body_set {
-        if k == "tools" || k.starts_with("tools.") {
-            // Tool schema edits are presented cleanly as diff hunks above; never dump raw JSON walls.
+        if k == "tools" || k.starts_with("tools.") || handled_msg_keys.contains(k) {
+            // Tool schema and textual message edits are presented cleanly as diff hunks above.
             continue;
         }
         let rendered = v.to_string();
@@ -1577,5 +1915,329 @@ mod tests {
             match_hunk_meta(&hunk, &pos_only).as_deref(),
             Some("prompts/fallback.md")
         );
+    }
+
+    #[test]
+    fn diffs_responses_tool_output_body_set_into_first_class_hunk() {
+        let baseline = CanonicalRequest {
+            api_kind: ApiKind::Responses,
+            model: "gpt-test".into(),
+            body: json!({
+                "instructions": "Keep system prompt unchanged.",
+                "input": [
+                    {"role": "user", "content": "Check latest messages"},
+                    {
+                        "type": "function_call",
+                        "call_id": "call_plan_1",
+                        "name": "plan_task",
+                        "arguments": "{}"
+                    },
+                    {
+                        "type": "function_call_output",
+                        "call_id": "call_plan_1",
+                        "output": "Missing app. Add an old_tool install step: com.example.chat."
+                    }
+                ]
+            }),
+            headers: BTreeMap::new(),
+            source_ref: None,
+            source_kind: None,
+        };
+        let mut patch = CandidatePatch {
+            target_file: Some("app/agents/precheck.py".into()),
+            ..Default::default()
+        };
+        patch.body_set.insert(
+            "input.2.output".into(),
+            json!("Missing app. Add an app_control install step: com.example.chat."),
+        );
+        patch.body_set.insert("temperature".into(), json!(0));
+        patch
+            .hunk_notes
+            .insert("plan_task".into(), "修复缺包重试提示词中的工具名".into());
+
+        let cand = Candidate {
+            id: "cand_msg_1".into(),
+            experiment_id: "exp_1".into(),
+            label: "v1".into(),
+            parent_id: None,
+            patch,
+            rationale: "Fix retry message.".into(),
+            created_at: "2026-12-15T00:00:00Z".into(),
+        };
+
+        let view = build_candidate_diff_view(&baseline, &cand, &HashMap::new());
+        assert_eq!(view.hunks.len(), 1);
+        assert_eq!(
+            view.hunks[0].section_label.as_deref(),
+            Some("工具回执 · plan_task (input.2.output)")
+        );
+        assert_eq!(
+            view.hunks[0].before,
+            "Missing app. Add an old_tool install step: com.example.chat."
+        );
+        assert_eq!(
+            view.hunks[0].after,
+            "Missing app. Add an app_control install step: com.example.chat."
+        );
+        assert_eq!(
+            view.hunks[0].note.as_deref(),
+            Some("修复缺包重试提示词中的工具名")
+        );
+        assert_eq!(
+            view.hunks[0].file_path.as_deref(),
+            Some("app/agents/precheck.py")
+        );
+        assert_eq!(view.other_changes, vec!["temperature = 0".to_string()]);
+        assert_eq!(view.pending_translations, 1);
+    }
+
+    #[test]
+    fn diffs_chat_tool_message_and_skips_system_message_duplicate() {
+        let baseline = CanonicalRequest {
+            api_kind: ApiKind::Chat,
+            model: "gpt-test".into(),
+            body: json!({
+                "messages": [
+                    {"role": "system", "content": "Old system instruction."},
+                    {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": "tc_1",
+                                "type": "function",
+                                "function": {"name": "search_items", "arguments": "{}"}
+                            }
+                        ]
+                    },
+                    {"role": "tool", "tool_call_id": "tc_1", "content": "Old tool feedback."}
+                ]
+            }),
+            headers: BTreeMap::new(),
+            source_ref: None,
+            source_kind: None,
+        };
+        let mut patch = CandidatePatch::default();
+        patch.body_set.insert(
+            "messages.0.content".into(),
+            json!("New system instruction."),
+        );
+        patch
+            .body_set
+            .insert("messages.2.content".into(), json!("New tool feedback."));
+
+        let cand = Candidate {
+            id: "cand_chat_1".into(),
+            experiment_id: "exp_1".into(),
+            label: "v1".into(),
+            parent_id: None,
+            patch,
+            rationale: String::new(),
+            created_at: "2026-12-15T00:00:00Z".into(),
+        };
+
+        let view = build_candidate_diff_view(&baseline, &cand, &HashMap::new());
+        // messages.0.content is already diffed by compute_prompt_hunks; messages.2.content becomes one tool hunk.
+        assert_eq!(view.hunks.len(), 2);
+        assert_eq!(view.hunks[0].before, "Old system instruction.");
+        assert_eq!(view.hunks[0].after, "New system instruction.");
+        assert_eq!(
+            view.hunks[1].section_label.as_deref(),
+            Some("工具回执 · search_items (messages.2.content)")
+        );
+        assert_eq!(view.hunks[1].before, "Old tool feedback.");
+        assert_eq!(view.hunks[1].after, "New tool feedback.");
+        assert_eq!(view.other_changes, Vec::<String>::new());
+    }
+
+    #[test]
+    fn preserves_non_content_fields_and_role_changes_on_chat_system_message() {
+        let baseline = CanonicalRequest {
+            api_kind: ApiKind::Chat,
+            model: "gpt-test".into(),
+            body: json!({
+                "messages": [
+                    {"role": "system", "name": "old_sys", "content": "Old system prompt."},
+                    {"role": "system", "content": "Second system prompt."}
+                ]
+            }),
+            headers: BTreeMap::new(),
+            source_ref: None,
+            source_kind: None,
+        };
+        let mut patch = CandidatePatch::default();
+        // Non-content textual + non-textual fields on a system message must remain visible.
+        patch
+            .body_set
+            .insert("messages.0.name".into(), json!("new_sys"));
+        patch.body_set.insert(
+            "messages.0.cache_control".into(),
+            json!({"type": "ephemeral"}),
+        );
+        // Changing role from system -> user while updating content must not swallow the new content.
+        patch
+            .body_set
+            .insert("messages.1.role".into(), json!("user"));
+        patch
+            .body_set
+            .insert("messages.1.content".into(), json!("Promoted user message."));
+
+        let cand = Candidate {
+            id: "cand_chat_sys_edge".into(),
+            experiment_id: "exp_1".into(),
+            label: "v1".into(),
+            parent_id: None,
+            patch,
+            rationale: String::new(),
+            created_at: "2026-12-15T00:00:00Z".into(),
+        };
+
+        let view = build_candidate_diff_view(&baseline, &cand, &HashMap::new());
+        assert!(
+            view.hunks
+                .iter()
+                .any(|h| h.before == "old_sys" && h.after == "new_sys"),
+            "messages.0.name edit should not be swallowed"
+        );
+        assert!(
+            view.hunks
+                .iter()
+                .any(|h| h.before == "system" && h.after == "user"),
+            "messages.1.role edit should not be swallowed"
+        );
+        assert!(
+            view.hunks
+                .iter()
+                .any(|h| h.before == "Second system prompt." && h.after == "Promoted user message."),
+            "messages.1.content after system->user role switch should not be swallowed"
+        );
+        assert!(
+            view.other_changes
+                .iter()
+                .any(|s| s.contains("messages.0.cache_control")),
+            "non-textual cache_control edit should remain in other_changes"
+        );
+    }
+
+    #[test]
+    fn tracks_shifted_indices_across_body_del_and_prepended_instructions() {
+        // Case 1: Responses body_del removes input.0 while body_set edits input.2.output
+        let responses_base = CanonicalRequest {
+            api_kind: ApiKind::Responses,
+            model: "gpt-test".into(),
+            body: json!({
+                "input": [
+                    {"role": "user", "content": "Drop me"},
+                    {"type": "function_call", "call_id": "call_1", "name": "lookup", "arguments": "{}"},
+                    {"type": "function_call_output", "call_id": "call_1", "output": "Old output"}
+                ]
+            }),
+            headers: BTreeMap::new(),
+            source_ref: None,
+            source_kind: None,
+        };
+        let mut resp_patch = CandidatePatch::default();
+        resp_patch
+            .body_set
+            .insert("input.2.output".into(), json!("New output"));
+        resp_patch.body_del.push("input.0".into());
+
+        let resp_cand = Candidate {
+            id: "cand_shift_1".into(),
+            experiment_id: "exp_1".into(),
+            label: "v1".into(),
+            parent_id: None,
+            patch: resp_patch,
+            rationale: String::new(),
+            created_at: "2026-12-15T00:00:00Z".into(),
+        };
+        let resp_view = build_candidate_diff_view(&responses_base, &resp_cand, &HashMap::new());
+        assert_eq!(resp_view.hunks.len(), 1);
+        assert_eq!(resp_view.hunks[0].before, "Old output");
+        assert_eq!(resp_view.hunks[0].after, "New output");
+        assert_eq!(
+            resp_view.hunks[0].section_label.as_deref(),
+            Some("工具回执 · lookup (input.1.output)")
+        );
+
+        // Case 2: Chat without system message sets instructions (prepends messages[0]) + edits messages.1.content
+        let chat_base = CanonicalRequest {
+            api_kind: ApiKind::Chat,
+            model: "gpt-test".into(),
+            body: json!({
+                "messages": [
+                    {"role": "user", "content": "Original user ask"}
+                ]
+            }),
+            headers: BTreeMap::new(),
+            source_ref: None,
+            source_kind: None,
+        };
+        let mut chat_patch = CandidatePatch {
+            instructions: Some("Added system prompt".into()),
+            ..Default::default()
+        };
+        chat_patch
+            .body_set
+            .insert("messages.1.content".into(), json!("Updated user ask"));
+        let chat_cand = Candidate {
+            id: "cand_shift_2".into(),
+            experiment_id: "exp_1".into(),
+            label: "v1".into(),
+            parent_id: None,
+            patch: chat_patch,
+            rationale: String::new(),
+            created_at: "2026-12-15T00:00:00Z".into(),
+        };
+        let chat_view = build_candidate_diff_view(&chat_base, &chat_cand, &HashMap::new());
+        assert_eq!(chat_view.hunks.len(), 2);
+        assert_eq!(chat_view.hunks[0].before, "");
+        assert_eq!(chat_view.hunks[0].after, "Added system prompt");
+        assert_eq!(chat_view.hunks[1].before, "Original user ask");
+        assert_eq!(chat_view.hunks[1].after, "Updated user ask");
+    }
+
+    #[test]
+    fn deduplicates_equivalent_dot_path_aliases_in_body_set() {
+        let baseline = CanonicalRequest {
+            api_kind: ApiKind::Responses,
+            model: "gpt-test".into(),
+            body: json!({
+                "input": [
+                    {"role": "user", "content": "hi"},
+                    {"type": "function_call", "call_id": "call_1", "name": "plan_task", "arguments": "{}"},
+                    {"type": "function_call_output", "call_id": "call_1", "output": "Old value"}
+                ]
+            }),
+            headers: BTreeMap::new(),
+            source_ref: None,
+            source_kind: None,
+        };
+        let mut patch = CandidatePatch::default();
+        patch
+            .body_set
+            .insert(".input.2.output".into(), json!("Alias 1"));
+        patch
+            .body_set
+            .insert("input.02.output".into(), json!("Alias 2"));
+        patch
+            .body_set
+            .insert("input.2.output".into(), json!("Final value"));
+
+        let cand = Candidate {
+            id: "cand_alias_1".into(),
+            experiment_id: "exp_1".into(),
+            label: "v1".into(),
+            parent_id: None,
+            patch,
+            rationale: String::new(),
+            created_at: "2026-12-15T00:00:00Z".into(),
+        };
+        let view = build_candidate_diff_view(&baseline, &cand, &HashMap::new());
+        assert_eq!(view.hunks.len(), 1);
+        assert_eq!(view.hunks[0].before, "Old value");
+        assert_eq!(view.hunks[0].after, "Final value");
+        assert_eq!(view.other_changes, Vec::<String>::new());
     }
 }
