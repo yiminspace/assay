@@ -822,3 +822,72 @@ def test_browser_candidate_tree_adopt_and_discard_in_switcher() -> None:
         page.wait_for_selector(f'[data-testid="tree-discard-{exp1}"]')
 
         browser.close()
+
+
+def test_browser_multifile_diff_groups_and_pr_links() -> None:
+    def seed_multifile_candidate(data_dir: pathlib.Path, exp1: str, _exp2: str, _cand1: str) -> str:
+        base_prompt = json.loads(FIXTURE_RESPONSES.read_text(encoding="utf-8"))["instructions"]
+        inst_file = data_dir / "multifile.txt"
+        inst_file.write_text(
+            base_prompt.replace(
+                "5. Prefer direct API checks over blind screen navigation.",
+                "5. Prefer direct read-only checks before navigating system screens.",
+            ),
+            encoding="utf-8",
+        )
+        c2 = subprocess.run(
+            [
+                str(BIN),
+                "--config",
+                str(data_dir / "empty-config.toml"),
+                "--data-dir",
+                str(data_dir),
+                "candidate",
+                "create",
+                exp1,
+                "--label",
+                "v2 · multifile PR",
+                "--pr-url",
+                "https://github.com/example/repo/pull/99",
+                "--hunk-file",
+                "*=prompts/security.md",
+                "--hunk-file",
+                "device_check=tools/device_check.py",
+                "--instructions-file",
+                str(inst_file),
+                "--body-set",
+                'tools.0.description="Read-only device capability check."',
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        return json.loads(c2.stdout)["candidate"]["id"]
+
+    with running_assay_gui(on_seed=seed_multifile_candidate) as (base_url, exp1, _exp2, _cand1, cand2), sync_playwright() as p:
+        browser = p.chromium.launch()
+        page = browser.new_page(viewport={"width": 410, "height": 844})
+        page.goto(f"{base_url}/?experiment={exp1}&candidate={cand2}", wait_until="domcontentloaded")
+        page.wait_for_selector('[data-testid="diff-file-jump-bar"]')
+        page.wait_for_selector('[data-testid="diff-file-group-0"]')
+        page.wait_for_selector('[data-testid="diff-file-group-1"]')
+
+        assert "prompts/security.md" in page.locator('[data-testid="diff-file-group-0"]').inner_text()
+        assert "tools/device_check.py" in page.locator('[data-testid="diff-file-group-1"]').inner_text()
+
+        # PR diff anchor link resolves deterministically with #diff-<sha256>
+        link_title = page.locator('[data-testid="diff-file-link-0"]').get_attribute("title") or ""
+        assert link_title.startswith("https://github.com/example/repo/pull/99/changes#diff-")
+        assert len(link_title.split("#diff-")[-1]) == 64
+
+        # Collapse first file group, then jump pill auto-expands it
+        page.click('[data-testid="diff-file-toggle-0"]')
+        assert page.locator('[data-testid="diff-file-toggle-0"]').get_attribute("aria-expanded") == "false"
+        page.click('[data-testid="diff-file-jump-0"]')
+        assert page.locator('[data-testid="diff-file-toggle-0"]').get_attribute("aria-expanded") == "true"
+
+        # Narrow viewport must remain free of horizontal overflow
+        overflow = page.evaluate("document.documentElement.scrollWidth - document.documentElement.clientWidth")
+        assert overflow <= 1, f"unexpected horizontal overflow on narrow multifile diff: {overflow}px"
+
+        browser.close()

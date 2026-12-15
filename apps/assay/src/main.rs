@@ -215,6 +215,9 @@ struct CandidateCreateCmd {
     /// Optional repository-relative file path this candidate is intended to land in
     #[arg(long)]
     target_file: Option<String>,
+    /// Optional GitHub pull request URL to auto-generate per-file diff anchor links
+    #[arg(long)]
+    pr_url: Option<String>,
     #[arg(long)]
     parent: Option<String>,
     #[arg(long)]
@@ -234,6 +237,9 @@ struct CandidateCreateCmd {
     /// Optional per-hunk note or source link (KEY=TEXT, repeatable; KEY can be 1, L13, or tool name)
     #[arg(long = "hunk-note")]
     hunk_notes: Vec<String>,
+    /// Optional per-hunk repository-relative file path (KEY=PATH, repeatable; KEY can be 1, L13, tool name, or *)
+    #[arg(long = "hunk-file")]
+    hunk_files: Vec<String>,
     /// Wait synchronously for translation instead of running in background
     #[arg(long)]
     sync_translate: bool,
@@ -692,7 +698,12 @@ async fn handle_candidate(
                 .target_file
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty());
+            patch.pr_url = c
+                .pr_url
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
             patch.hunk_notes = parse_kv_pairs(&c.hunk_notes)?;
+            patch.hunk_files = parse_kv_pairs(&c.hunk_files)?;
             let rationale = if let Some(path) = c.rationale_file {
                 fs::read_to_string(path)?
             } else {
@@ -1129,9 +1140,14 @@ async fn handle_diff(cmd: DiffCmd, config: &AssayConfig, store: &AssayStore) -> 
                 TranslationStatus::Pending => "pending",
                 TranslationStatus::Failed => "failed",
             };
+            let file_prefix = h
+                .file_path
+                .as_deref()
+                .map(|p| format!("{p} · "))
+                .unwrap_or_default();
             println!(
-                "--- {} (L{} -> L{}, {}) ---",
-                h.hunk_id, h.before_start, h.after_start, status
+                "--- {} ({}L{} -> L{}, {}) ---",
+                h.hunk_id, file_prefix, h.before_start, h.after_start, status
             );
             if h.translation_status == TranslationStatus::Ready {
                 if !h.before_zh.is_empty() {

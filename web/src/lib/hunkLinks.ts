@@ -86,18 +86,43 @@ export function extractMarkdownLinks(text: string): ParsedLink[] {
 }
 
 export function resolveHunkLinks(
-  hunk: Pick<DiffHunk, "before_start" | "before_count" | "after_start" | "section_label" | "note">,
+  hunk: Pick<
+    DiffHunk,
+    "before_start" | "before_count" | "after_start" | "section_label" | "note" | "file_path" | "file_url"
+  >,
   rationaleLinks: ParsedLink[],
   totalPromptHunks: number,
   targetFile?: string | null,
 ): ParsedLink[] {
+  const directFileLink: ParsedLink | null = hunk.file_url
+    ? {
+        text:
+          (hunk.file_path && hunk.file_path.split("/").pop()) ||
+          basenameFromHref(hunk.file_url) ||
+          hunk.file_path ||
+          "查看文件",
+        href: hunk.file_url,
+      }
+    : null;
+
+  const mergeWithDirect = (links: ParsedLink[]): ParsedLink[] => {
+    if (!directFileLink) return dedupeLinks(links).slice(0, 2);
+    return dedupeLinks([directFileLink, ...links]).slice(0, 2);
+  };
+
   // Prefer explicit links embedded in this hunk's own note so candidate-level
   // context links do not override per-hunk source references.
   const noteLinks = hunk.note ? extractMarkdownLinks(hunk.note) : [];
   if (noteLinks.length > 0) {
-    return dedupeLinks(noteLinks)
-      .slice(0, 2)
-      .map((link) => formatHunkLink(link, hunk.section_label));
+    return mergeWithDirect(
+      dedupeLinks(noteLinks)
+        .slice(0, 2)
+        .map((link) => formatHunkLink(link, hunk.section_label)),
+    );
+  }
+
+  if (directFileLink && rationaleLinks.length === 0) {
+    return [directFileLink];
   }
 
   if (rationaleLinks.length === 0) return [];
@@ -115,10 +140,10 @@ export function resolveHunkLinks(
       return Boolean(toolToken && toolToken.length >= 3 && hay.includes(toolToken));
     });
     if (strong.length > 0) {
-      return dedupeLinks(strong).slice(0, 2);
+      return mergeWithDirect(strong);
     }
     const generic = rationaleLinks.filter((l) => isLikelyToolOrSchemaLink(l));
-    return dedupeLinks(generic).slice(0, 2);
+    return mergeWithDirect(generic);
   }
 
   // Prompt hunk: first match explicit #L<n> line anchors within ±3 lines,
@@ -139,9 +164,7 @@ export function resolveHunkLinks(
   if (lineMatched.length > 0) {
     const targetMatched = lineMatched.filter((l) => matchesTargetFile(l.href, targetFile));
     const chosen = targetMatched.length > 0 ? targetMatched : lineMatched;
-    return dedupeLinks(chosen)
-      .slice(0, 2)
-      .map((link) => formatHunkLink(link, hunk.section_label));
+    return mergeWithDirect(chosen.map((link) => formatHunkLink(link, hunk.section_label)));
   }
 
   // If there is only one prompt hunk, attach only prompt/target-file links from rationale.
@@ -150,11 +173,9 @@ export function resolveHunkLinks(
     if (promptLinks.length > 0) {
       const targetMatched = promptLinks.filter((l) => matchesTargetFile(l.href, targetFile));
       const chosen = targetMatched.length > 0 ? targetMatched : promptLinks;
-      return dedupeLinks(chosen)
-        .slice(0, 2)
-        .map((link) => formatHunkLink(link, hunk.section_label));
+      return mergeWithDirect(chosen.map((link) => formatHunkLink(link, hunk.section_label)));
     }
   }
 
-  return [];
+  return directFileLink ? [directFileLink] : [];
 }

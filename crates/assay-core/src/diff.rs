@@ -173,6 +173,8 @@ pub fn compute_prompt_hunks(
             translation_error,
             section_label,
             note: None,
+            file_path: None,
+            file_url: None,
         });
     }
 
@@ -327,6 +329,8 @@ fn push_tool_hunk(
         translation_error,
         section_label: Some(section_label),
         note: None,
+        file_path: None,
+        file_url: None,
     });
 }
 
@@ -532,30 +536,104 @@ fn compute_tool_schema_hunks(
     (hunks, added, removed)
 }
 
-fn match_hunk_note(hunk: &DiffHunk, notes: &BTreeMap<String, String>) -> Option<String> {
-    if notes.is_empty() {
+fn match_hunk_meta(hunk: &DiffHunk, map: &BTreeMap<String, String>) -> Option<String> {
+    if map.is_empty() {
         return None;
     }
     let idx_key = (hunk.index + 1).to_string();
-    if let Some(v) = notes.get(&hunk.hunk_id).or_else(|| notes.get(&idx_key)) {
+    if let Some(v) = map.get(&hunk.hunk_id).or_else(|| map.get(&idx_key)) {
         return Some(v.clone());
     }
     if hunk.before_start > 0 {
         let line_key = format!("L{}", hunk.before_start);
-        if let Some(v) = notes.get(&line_key) {
+        if let Some(v) = map.get(&line_key) {
+            return Some(v.clone());
+        }
+    }
+    if hunk.after_start > 0 && hunk.after_start != hunk.before_start {
+        let line_key = format!("L{}", hunk.after_start);
+        if let Some(v) = map.get(&line_key) {
             return Some(v.clone());
         }
     }
     if let Some(ref label) = hunk.section_label {
         let lower_label = label.to_lowercase();
-        for (k, v) in notes {
+        for (k, v) in map {
             let kl = k.trim().to_lowercase();
-            if !kl.is_empty() && lower_label.contains(&kl) {
+            if !kl.is_empty() && kl != "*" && lower_label.contains(&kl) {
                 return Some(v.clone());
             }
         }
     }
-    None
+    map.get("*").cloned()
+}
+
+pub fn normalize_repo_path(path: &str) -> String {
+    let trimmed = path.trim().replace('\\', "/");
+    let stripped = trimmed
+        .trim_start_matches("./")
+        .trim_start_matches('/')
+        .trim_end_matches('/');
+    stripped.to_string()
+}
+
+/// Build a GitHub Pull Request file diff anchor URL (`.../pull/<num>/changes#diff-<sha256(path)>`).
+pub fn github_pr_file_diff_url(pr_url: &str, file_path: &str) -> Option<String> {
+    let norm_path = normalize_repo_path(file_path);
+    if norm_path.is_empty() {
+        return None;
+    }
+    let parsed = url::Url::parse(pr_url.trim()).ok()?;
+    if parsed.scheme() != "http" && parsed.scheme() != "https" {
+        return None;
+    }
+    let host = parsed.host_str()?;
+    let segments: Vec<&str> = parsed.path_segments()?.filter(|s| !s.is_empty()).collect();
+    if segments.len() < 4
+        || segments[2] != "pull"
+        || !segments[3].chars().all(|c| c.is_ascii_digit())
+    {
+        return None;
+    }
+    let port_part = parsed.port().map(|p| format!(":{p}")).unwrap_or_default();
+    let base = format!(
+        "{}://{}{}/{}/{}/pull/{}/changes",
+        parsed.scheme(),
+        host,
+        port_part,
+        segments[0],
+        segments[1],
+        segments[3]
+    );
+    let mut hasher = Sha256::new();
+    hasher.update(norm_path.as_bytes());
+    let digest = hex::encode(hasher.finalize());
+    Some(format!("{base}#diff-{digest}"))
+}
+
+fn extract_repo_file_from_note(note: &str) -> (Option<String>, Option<String>) {
+    static MD_LINK_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re = MD_LINK_RE
+        .get_or_init(|| regex::Regex::new(r"\[[^\]]+\]\((https?://[^)\s]+)\)").expect("valid"));
+    for caps in re.captures_iter(note) {
+        let Some(href) = caps.get(1).map(|m| m.as_str()) else {
+            continue;
+        };
+        let Ok(parsed) = url::Url::parse(href) else {
+            continue;
+        };
+        let Some(segs) = parsed.path_segments() else {
+            continue;
+        };
+        let parts: Vec<&str> = segs.filter(|s| !s.is_empty()).collect();
+        if parts.len() >= 5 && (parts[2] == "blob" || parts[2] == "edit") {
+            let rel = normalize_repo_path(&parts[4..].join("/"));
+            if !rel.is_empty() {
+                return (Some(rel), Some(href.to_string()));
+            }
+        }
+    }
+    (None, None)
 }
 
 fn tokenize_inline(text: &str) -> Vec<&str> {
@@ -771,10 +849,42 @@ pub fn build_candidate_diff_view_against(
     added_lines += tool_added;
     removed_lines += tool_removed;
 
-    // Attach optional explicit per-hunk notes
+    let normalized_target_file = candidate
+        .patch
+        .target_file
+        .as_deref()
+        .map(normalize_repo_path)
+        .filter(|s| !s.is_empty());
+
+    // Attach optional explicit per-hunk notes, file paths, and PR/file source links
     for hunk in &mut hunks {
-        hunk.note = match_hunk_note(hunk, &candidate.patch.hunk_notes);
+        hunk.note = match_hunk_meta(hunk, &candidate.patch.hunk_notes);
+        let explicit_file = match_hunk_meta(hunk, &candidate.patch.hunk_files)
+            .map(|s| normalize_repo_path(&s))
+            .filter(|s| !s.is_empty());
+        let (note_file, note_url) = hunk
+            .note
+            .as_deref()
+            .map(extract_repo_file_from_note)
+            .unwrap_or((None, None));
+        let resolved_file = explicit_file
+            .or(note_file)
+            .or_else(|| normalized_target_file.clone());
+        let resolved_url = match (candidate.patch.pr_url.as_deref(), resolved_file.as_deref()) {
+            (Some(pr), Some(path)) => github_pr_file_diff_url(pr, path).or(note_url),
+            _ => note_url,
+        };
+        hunk.file_path = resolved_file;
+        hunk.file_url = resolved_url;
     }
+
+    let target_file_url = match (
+        candidate.patch.pr_url.as_deref(),
+        normalized_target_file.as_deref(),
+    ) {
+        (Some(pr), Some(path)) => github_pr_file_diff_url(pr, path),
+        _ => None,
+    };
 
     let pending_translations = hunks
         .iter()
@@ -821,6 +931,8 @@ pub fn build_candidate_diff_view_against(
         label: candidate.label.clone(),
         kind: effective_kind,
         target_file: candidate.patch.target_file.clone(),
+        target_file_url,
+        pr_url: candidate.patch.pr_url.clone(),
         parent_id: candidate.parent_id.clone(),
         base_label,
         rationale: candidate.rationale.clone(),
@@ -1261,6 +1373,109 @@ mod tests {
             right
                 .iter()
                 .any(|s| s.kind == InlineSegKind::Insert && s.text == "short concise")
+        );
+    }
+
+    #[test]
+    fn github_pr_file_diff_url_normalizes_and_hashes_path() {
+        let u1 =
+            github_pr_file_diff_url("https://github.com/acme/demo/pull/42", "prompts/agent.md")
+                .unwrap();
+        let u2 = github_pr_file_diff_url(
+            "https://github.com/acme/demo/pull/42/files#diff-old",
+            "./prompts/agent.md",
+        )
+        .unwrap();
+        let u3 = github_pr_file_diff_url(
+            "https://github.com/acme/demo/pull/42/changes",
+            "/prompts/agent.md",
+        )
+        .unwrap();
+        assert_eq!(u1, u2);
+        assert_eq!(u1, u3);
+        assert!(u1.starts_with("https://github.com/acme/demo/pull/42/changes#diff-"));
+        assert_eq!(u1.split("#diff-").nth(1).unwrap().len(), 64);
+
+        assert!(
+            github_pr_file_diff_url("https://github.com/acme/demo/issues/42", "a.md").is_none()
+        );
+        assert!(github_pr_file_diff_url("not-a-url", "a.md").is_none());
+    }
+
+    #[test]
+    fn resolves_per_hunk_files_and_pr_urls_across_prompt_and_tool_hunks() {
+        let baseline = CanonicalRequest {
+            api_kind: ApiKind::Responses,
+            model: "test-model".to_string(),
+            body: json!({
+                "model": "test-model",
+                "instructions": "Header\nOld core rule\nMiddle 1\nMiddle 2\nOld app rule",
+                "tools": [{
+                    "type": "function",
+                    "name": "launch_app",
+                    "description": "Old launch desc",
+                    "parameters": {"type": "object", "properties": {}}
+                }]
+            }),
+            headers: BTreeMap::new(),
+            source_ref: None,
+            source_kind: None,
+        };
+        let mut hunk_files = BTreeMap::new();
+        hunk_files.insert("L2".to_string(), "prompts/core.md".to_string());
+        hunk_files.insert("launch_app".to_string(), "toolsets/launch.py".to_string());
+        let mut hunk_notes = BTreeMap::new();
+        hunk_notes.insert(
+            "L5".to_string(),
+            "App rule update, see [app.md](https://github.com/acme/demo/blob/abc123/prompts/app.md#L5)".to_string(),
+        );
+        let mut body_set = BTreeMap::new();
+        body_set.insert("tools.0.description".to_string(), json!("New launch desc"));
+        let candidate = Candidate {
+            id: "cand_1".to_string(),
+            experiment_id: "exp_1".to_string(),
+            label: "v1".to_string(),
+            parent_id: None,
+            patch: CandidatePatch {
+                target_file: Some("prompts/core.md".to_string()),
+                pr_url: Some("https://github.com/acme/demo/pull/99".to_string()),
+                instructions: Some(
+                    "Header\nNew core rule\nMiddle 1\nMiddle 2\nNew app rule".to_string(),
+                ),
+                body_set,
+                hunk_notes,
+                hunk_files,
+                ..Default::default()
+            },
+            rationale: "Multi-file test".to_string(),
+            created_at: "2026-01-01T00:00:00Z".to_string(),
+        };
+
+        let view = build_candidate_diff_view(&baseline, &candidate, &HashMap::new());
+        assert_eq!(
+            view.target_file_url,
+            github_pr_file_diff_url("https://github.com/acme/demo/pull/99", "prompts/core.md")
+        );
+        assert_eq!(view.hunks.len(), 3);
+        assert_eq!(view.hunks[0].file_path.as_deref(), Some("prompts/core.md"));
+        assert_eq!(
+            view.hunks[0].file_url,
+            github_pr_file_diff_url("https://github.com/acme/demo/pull/99", "prompts/core.md")
+        );
+        // Derived from hunk_notes blob link + upgraded to PR diff anchor
+        assert_eq!(view.hunks[1].file_path.as_deref(), Some("prompts/app.md"));
+        assert_eq!(
+            view.hunks[1].file_url,
+            github_pr_file_diff_url("https://github.com/acme/demo/pull/99", "prompts/app.md")
+        );
+        // Matched by section_label substring "launch_app"
+        assert_eq!(
+            view.hunks[2].file_path.as_deref(),
+            Some("toolsets/launch.py")
+        );
+        assert_eq!(
+            view.hunks[2].file_url,
+            github_pr_file_diff_url("https://github.com/acme/demo/pull/99", "toolsets/launch.py")
         );
     }
 }

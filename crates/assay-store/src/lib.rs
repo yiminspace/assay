@@ -1060,6 +1060,8 @@ impl AssayStore {
                     label: c.label.clone(),
                     kind: effective_candidate_kind(c),
                     target_file: c.patch.target_file.clone(),
+                    target_file_url: None,
+                    pr_url: c.patch.pr_url.clone(),
                     parent_id: c.parent_id.clone(),
                     base_label: None,
                     rationale: c.rationale.clone(),
