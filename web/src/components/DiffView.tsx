@@ -7,6 +7,7 @@ import type {
   ReviewComment,
 } from "../types";
 import { parseMarkdownLinks } from "../lib/format";
+import { groupHunksByFile } from "../lib/fileGroups";
 import { extractMarkdownLinks, resolveHunkLinks } from "../lib/hunkLinks";
 import { computeInlineDiff } from "../lib/inlineDiff";
 import {
@@ -14,7 +15,7 @@ import {
   originalCollapseKey,
   type OriginalCollapseState,
 } from "../lib/originalCollapse";
-import { IconCheck, IconExternal, IconPlus, IconRefresh, IconX } from "./Icons";
+import { IconCheck, IconChevronDown, IconExternal, IconPlus, IconRefresh, IconX } from "./Icons";
 
 interface ComposerAnchor {
   hunkId: string;
@@ -75,6 +76,7 @@ export function DiffView({
   onDeleteComment,
 }: DiffViewProps) {
   const [expandedLargeHunks, setExpandedLargeHunks] = useState<Record<string, boolean>>({});
+  const [collapsedFileGroups, setCollapsedFileGroups] = useState<Record<string, boolean>>({});
   const [composerAnchor, setComposerAnchor] = useState<ComposerAnchor | null>(null);
   const [draftText, setDraftText] = useState("");
   const [submitting, setSubmitting] = useState(false);
@@ -111,6 +113,14 @@ export function DiffView({
 
   const rationaleLinks = useMemo(
     () => (activeDiff ? extractMarkdownLinks(activeDiff.rationale) : []),
+    [activeDiff],
+  );
+
+  const fileGrouping = useMemo(
+    () =>
+      activeDiff
+        ? groupHunksByFile(activeDiff.hunks, activeDiff.target_file, activeDiff.target_file_url)
+        : { grouped: false, groups: [] },
     [activeDiff],
   );
 
@@ -200,6 +210,310 @@ export function DiffView({
   // Filter any legacy oversized raw JSON strings defensively in case an older DB entry has one
   const visibleOtherChanges = activeDiff.other_changes.filter((chg) => chg.length <= 160);
 
+  const renderHunk = (hunk: DiffHunk, hunkIdx: number) => {
+    const hasZh = hunk.translation_status === "ready";
+    const origKey = originalCollapseKey(experimentId, activeDiff.candidate_id, hunk.hunk_id);
+    const showOrig = !isOriginalCollapsed(originalCollapse, origKey);
+    const isComposing = composerAnchor?.hunkId === hunk.hunk_id;
+    const hunkReviews = candidateReviews.filter((r) => r.hunk_id === hunk.hunk_id);
+    const zhInline = zhSegmentsByHunk.get(hunk.hunk_id) ?? {
+      beforeSegments: [],
+      afterSegments: [],
+    };
+    const primarySide: "before" | "after" =
+      (hasZh ? zhInline.afterSegments.length > 0 : hunk.after_segments.length > 0)
+        ? "after"
+        : "before";
+    const isToolHunk = hunk.before_start === 0 && hunk.after_start === 0;
+    const hunkLinks = resolveHunkLinks(
+      hunk,
+      rationaleLinks,
+      promptHunkCount,
+      hunk.file_path ?? activeDiff.target_file,
+    );
+    const hunkNote = hunk.note?.trim() || (inlineSingleRationale ? activeDiff.rationale.trim() : "");
+    const locText = isToolHunk
+      ? hunk.section_label || "工具 Schema"
+      : `L${hunk.before_start} → L${hunk.after_start}`;
+    const maxLines = Math.max(hunk.before_count, hunk.after_count);
+    const maxChars = Math.max(
+      hunk.before.length,
+      hunk.after.length,
+      hunk.before_zh.length,
+      hunk.after_zh.length,
+    );
+    const isOversized = maxLines > 18 || maxChars > 1400;
+    const largeKey = `${activeDiff.candidate_id}:${hunk.hunk_id}`;
+    const isClamped = isOversized && !expandedLargeHunks[largeKey];
+
+    return (
+      <section
+        key={hunk.hunk_id}
+        className="as-hunk-wrap"
+        data-testid={`hunk-${hunk.hunk_id}`}
+      >
+        {hunk.collapsed_before_lines > 0 && (
+          <div className="as-collapsed-divider">
+            <span>省略 {hunk.collapsed_before_lines} 行未改动上下文</span>
+          </div>
+        )}
+
+        <div className="as-hunk-card">
+          <header className="as-hunk-head">
+            <div className="as-hunk-head-left">
+              <span className="as-hunk-loc">
+                {activeDiff.hunks.length > 1 ? `#${hunkIdx + 1} · ` : ""}
+                {locText}
+              </span>
+              {!isToolHunk && hunk.section_label && (
+                <span className="as-hunk-section" title={hunk.section_label}>
+                  {hunk.section_label}
+                </span>
+              )}
+              {hunkLinks.map((lnk, li) => (
+                <button
+                  key={li}
+                  type="button"
+                  className="as-hunk-src-link"
+                  data-testid={`hunk-link-${hunk.hunk_id}-${li}`}
+                  onClick={() => onOpenLink(lnk.href)}
+                  title={lnk.href}
+                >
+                  <span>{lnk.text}</span>
+                  <IconExternal />
+                </button>
+              ))}
+              {hunkReviews.length > 0 && (
+                <span className="as-hunk-rev-badge">{hunkReviews.length} 评论</span>
+              )}
+            </div>
+            <div className="as-hunk-actions">
+              {hunk.translation_status === "pending" && (
+                <span className="as-hunk-state">翻译中…</span>
+              )}
+              {hunk.translation_status === "failed" && (
+                <button
+                  type="button"
+                  className="as-mini-btn is-error"
+                  onClick={onRetryTranslation}
+                >
+                  重试译文
+                </button>
+              )}
+              {hasZh && (!showOrig || !(isWide && bilingualWide)) && (
+                <button
+                  type="button"
+                  className="as-mini-btn"
+                  data-testid={`toggle-orig-${hunk.hunk_id}`}
+                  onClick={() => onToggleHunkOriginal(origKey)}
+                >
+                  {showOrig ? "收起原文" : "展开原文"}
+                </button>
+              )}
+            </div>
+          </header>
+
+          {hunkNote && (
+            <div className="as-hunk-note" data-testid={`hunk-note-${hunk.hunk_id}`}>
+              {renderMarkdownText(hunkNote)}
+            </div>
+          )}
+
+          <div className={`as-hunk-body-wrap ${isClamped ? "is-clamped" : ""}`}>
+            {isWide && bilingualWide && hasZh && showOrig ? (
+              <div className="as-bilingual-grid" data-testid="bilingual-grid">
+                <div className="as-diff-col">
+                  <div className="as-col-label">中文译文</div>
+                  <UnifiedSegmentBlocks
+                    hunkId={hunk.hunk_id}
+                    lang="zh"
+                    beforeSegs={zhInline.beforeSegments}
+                    afterSegs={zhInline.afterSegments}
+                    mono={false}
+                    primaryTestIdSide={primarySide}
+                    activeAnchor={composerAnchor}
+                    onCommentBlock={(side) => openComposerFor(hunk.hunk_id, side, "zh")}
+                  />
+                </div>
+                <div className="as-diff-col">
+                  <div className="as-col-label">英文原文</div>
+                  <UnifiedSegmentBlocks
+                    hunkId={hunk.hunk_id}
+                    lang="en"
+                    beforeSegs={hunk.before_segments}
+                    afterSegs={hunk.after_segments}
+                    mono
+                    activeAnchor={composerAnchor}
+                    onCommentBlock={(side) => openComposerFor(hunk.hunk_id, side, "en")}
+                  />
+                </div>
+              </div>
+            ) : (
+              <div className="as-unified-body" data-testid={`unified-body-${hunk.hunk_id}`}>
+                {hasZh ? (
+                  <>
+                    <UnifiedSegmentBlocks
+                      hunkId={hunk.hunk_id}
+                      lang="zh"
+                      beforeSegs={zhInline.beforeSegments}
+                      afterSegs={zhInline.afterSegments}
+                      mono={false}
+                      primaryTestIdSide={primarySide}
+                      activeAnchor={composerAnchor}
+                      onCommentBlock={(side) => openComposerFor(hunk.hunk_id, side, "zh")}
+                    />
+                    {showOrig && (
+                      <div
+                        className="as-orig-drawer"
+                        data-testid={`orig-drawer-${hunk.hunk_id}`}
+                      >
+                        <div className="as-col-label">英文原文</div>
+                        <UnifiedSegmentBlocks
+                          hunkId={hunk.hunk_id}
+                          lang="en"
+                          beforeSegs={hunk.before_segments}
+                          afterSegs={hunk.after_segments}
+                          mono
+                          activeAnchor={composerAnchor}
+                          onCommentBlock={(side) =>
+                            openComposerFor(hunk.hunk_id, side, "en")
+                          }
+                        />
+                      </div>
+                    )}
+                  </>
+                ) : (
+                  <UnifiedSegmentBlocks
+                    hunkId={hunk.hunk_id}
+                    lang="en"
+                    beforeSegs={hunk.before_segments}
+                    afterSegs={hunk.after_segments}
+                    mono
+                    primaryTestIdSide={primarySide}
+                    activeAnchor={composerAnchor}
+                    onCommentBlock={(side) => openComposerFor(hunk.hunk_id, side, "en")}
+                  />
+                )}
+              </div>
+            )}
+            {isClamped && <div className="as-hunk-fade" aria-hidden="true" />}
+          </div>
+
+          {isOversized && (
+            <button
+              type="button"
+              className="as-hunk-expand-btn"
+              data-testid={`toggle-expand-${hunk.hunk_id}`}
+              onClick={() =>
+                setExpandedLargeHunks((prev) => ({
+                  ...prev,
+                  [largeKey]: !prev[largeKey],
+                }))
+              }
+            >
+              {isClamped
+                ? maxLines > 18
+                  ? `展开全部（共 ${maxLines} 行）`
+                  : "展开长改动"
+                : "收起长改动"}
+            </button>
+          )}
+
+          {isComposing && composerAnchor && (
+            <div className="as-composer" data-testid={`comment-composer-${hunk.hunk_id}`}>
+              <div className="as-composer-anchor">
+                <span>
+                  {locText} · {composerAnchor.side === "after" ? "改动后" : "改动前"}
+                </span>
+                {composerAnchor.selectedQuote && (
+                  <span className="as-composer-quote" title={composerAnchor.selectedQuote}>
+                    「{composerAnchor.selectedQuote}」
+                  </span>
+                )}
+              </div>
+              <textarea
+                className="as-textarea"
+                data-testid={`comment-input-${hunk.hunk_id}`}
+                rows={2}
+                autoFocus
+                placeholder={
+                  submitMode === "context"
+                    ? "写下评论（⌘+Enter 加入对话）…"
+                    : "写下评论（⌘+Enter 添加）…"
+                }
+                value={draftText}
+                onChange={(e) => setDraftText(e.target.value)}
+                onKeyDown={(e) => {
+                  if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+                    e.preventDefault();
+                    void handleSubmit(hunk);
+                  } else if (e.key === "Escape") {
+                    setComposerAnchor(null);
+                  }
+                }}
+              />
+              <div className="as-composer-actions">
+                <button
+                  type="button"
+                  className="as-ghost-btn"
+                  onClick={() => setComposerAnchor(null)}
+                >
+                  <IconX /> 取消
+                </button>
+                <div className="as-composer-submit">
+                  {submitMode === "context" ? (
+                    <button
+                      type="button"
+                      className="as-btn-primary"
+                      data-testid={`btn-add-context-${hunk.hunk_id}`}
+                      disabled={!draftText.trim() || submitting}
+                      onClick={() => void handleSubmit(hunk)}
+                    >
+                      <IconPlus /> 加入对话
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className="as-btn-primary"
+                      data-testid={`btn-copy-review-${hunk.hunk_id}`}
+                      disabled={!draftText.trim() || submitting}
+                      onClick={() => void handleSubmit(hunk)}
+                    >
+                      <IconCheck /> 添加评论
+                    </button>
+                  )}
+                </div>
+              </div>
+            </div>
+          )}
+
+          {hunkReviews.length > 0 && (
+            <div className="as-review-list" data-testid={`review-list-${hunk.hunk_id}`}>
+              {hunkReviews.map((rev) => {
+                const inQueue = queuedReviewIds.has(rev.id);
+                return (
+                  <div key={rev.id} className="as-review-item">
+                    <span className="as-review-body">{rev.body}</span>
+                    {inQueue && <span className="as-review-queued">已加入对话</span>}
+                    <button
+                      type="button"
+                      className="as-review-del"
+                      aria-label="删除评论"
+                      title="删除评论"
+                      onClick={() => void onDeleteComment(rev.id)}
+                    >
+                      <IconX />
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      </section>
+    );
+  };
+
   return (
     <div className="as-diff-view" data-testid="diff-view">
       {diffs.length > 1 && (
@@ -254,15 +568,41 @@ export function DiffView({
                 设为待落码
               </button>
             )}
-          {activeDiff.target_file && (
-            <span
-              className="as-badge as-target-file"
-              data-testid="diff-target-file"
-              title={`待落码目标文件：${activeDiff.target_file}`}
-            >
-              {activeDiff.target_file}
-            </span>
-          )}
+          {activeDiff.target_file &&
+            (activeDiff.target_file_url && /^https?:\/\//i.test(activeDiff.target_file_url) ? (
+              <button
+                type="button"
+                className="as-badge as-badge-btn as-target-file is-link"
+                data-testid="diff-target-file"
+                onClick={() => onOpenLink(activeDiff.target_file_url!)}
+                title={`在外部打开 ${activeDiff.target_file}：${activeDiff.target_file_url}`}
+              >
+                <span>{activeDiff.target_file}</span>
+                <IconExternal />
+              </button>
+            ) : (
+              <span
+                className="as-badge as-target-file"
+                data-testid="diff-target-file"
+                title={`待落码目标文件：${activeDiff.target_file}`}
+              >
+                {activeDiff.target_file}
+              </span>
+            ))}
+          {!activeDiff.target_file_url &&
+            activeDiff.pr_url &&
+            /^https?:\/\//i.test(activeDiff.pr_url) && (
+              <button
+                type="button"
+                className="as-badge as-badge-btn as-target-file is-link"
+                data-testid="diff-pr-link"
+                onClick={() => onOpenLink(activeDiff.pr_url!)}
+                title={`在外部打开 PR：${activeDiff.pr_url}`}
+              >
+                <span>PR</span>
+                <IconExternal />
+              </button>
+            )}
           {activeDiff.base_label && (
             <span
               className="as-badge is-base"
@@ -332,311 +672,111 @@ export function DiffView({
 
       {activeDiff.hunks.length === 0 ? (
         <div className="as-empty">此候选未修改系统提示词或工具描述正文。</div>
-      ) : (
-        <div className="as-hunks">
-          {activeDiff.hunks.map((hunk, hunkIdx) => {
-            const hasZh = hunk.translation_status === "ready";
-            const origKey = originalCollapseKey(experimentId, activeDiff.candidate_id, hunk.hunk_id);
-            const showOrig = !isOriginalCollapsed(originalCollapse, origKey);
-            const isComposing = composerAnchor?.hunkId === hunk.hunk_id;
-            const hunkReviews = candidateReviews.filter((r) => r.hunk_id === hunk.hunk_id);
-            const zhInline = zhSegmentsByHunk.get(hunk.hunk_id) ?? {
-              beforeSegments: [],
-              afterSegments: [],
-            };
-            const primarySide: "before" | "after" =
-              (hasZh ? zhInline.afterSegments.length > 0 : hunk.after_segments.length > 0)
-                ? "after"
-                : "before";
-            const isToolHunk = hunk.before_start === 0 && hunk.after_start === 0;
-            const hunkLinks = resolveHunkLinks(
-              hunk,
-              rationaleLinks,
-              promptHunkCount,
-              activeDiff.target_file,
-            );
-            const hunkNote = hunk.note?.trim() || (inlineSingleRationale ? activeDiff.rationale.trim() : "");
-            const locText = isToolHunk
-              ? hunk.section_label || "工具 Schema"
-              : `L${hunk.before_start} → L${hunk.after_start}`;
-            const maxLines = Math.max(hunk.before_count, hunk.after_count);
-            const maxChars = Math.max(
-              hunk.before.length,
-              hunk.after.length,
-              hunk.before_zh.length,
-              hunk.after_zh.length,
-            );
-            const isOversized = maxLines > 18 || maxChars > 1400;
-            const largeKey = `${activeDiff.candidate_id}:${hunk.hunk_id}`;
-            const isClamped = isOversized && !expandedLargeHunks[largeKey];
+      ) : fileGrouping.grouped ? (
+        <>
+          <nav
+            className="as-file-jump-bar"
+            aria-label="改动文件导航"
+            data-testid="diff-file-jump-bar"
+          >
+            <span className="as-file-jump-label">{fileGrouping.groups.length} 个文件</span>
+            {fileGrouping.groups.map((group, gi) => {
+              const anchorId = `diff-file-${experimentId}-${activeDiff.candidate_id}-${gi}`;
+              const collapseKey = `${activeDiff.candidate_id}:${group.key}`;
+              const displayPath = group.filePath ?? "其他改动";
+              const shortName = group.filePath
+                ? (group.filePath.split("/").filter(Boolean).pop() ?? group.filePath)
+                : "其他改动";
+              return (
+                <button
+                  key={group.key}
+                  type="button"
+                  className="as-file-jump-pill"
+                  data-testid={`diff-file-jump-${gi}`}
+                  title={displayPath}
+                  onClick={() => {
+                    setCollapsedFileGroups((prev) =>
+                      prev[collapseKey] ? { ...prev, [collapseKey]: false } : prev,
+                    );
+                    document
+                      .getElementById(anchorId)
+                      ?.scrollIntoView({ behavior: "smooth", block: "start" });
+                  }}
+                >
+                  <span className="as-file-jump-name">{shortName}</span>
+                  <span className="as-delta">
+                    <span className="as-delta-add">+{group.addedLines}</span>
+                    <span className="as-delta-del">-{group.removedLines}</span>
+                  </span>
+                </button>
+              );
+            })}
+          </nav>
 
-            return (
-              <section
-                key={hunk.hunk_id}
-                className="as-hunk-wrap"
-                data-testid={`hunk-${hunk.hunk_id}`}
-              >
-                {hunk.collapsed_before_lines > 0 && (
-                  <div className="as-collapsed-divider">
-                    <span>省略 {hunk.collapsed_before_lines} 行未改动上下文</span>
-                  </div>
-                )}
-
-                <div className="as-hunk-card">
-                  <header className="as-hunk-head">
-                    <div className="as-hunk-head-left">
-                      <span className="as-hunk-loc">
-                        {activeDiff.hunks.length > 1 ? `#${hunkIdx + 1} · ` : ""}
-                        {locText}
+          <div className="as-hunks">
+            {fileGrouping.groups.map((group, gi) => {
+              const anchorId = `diff-file-${experimentId}-${activeDiff.candidate_id}-${gi}`;
+              const collapseKey = `${activeDiff.candidate_id}:${group.key}`;
+              const isCollapsed = Boolean(collapsedFileGroups[collapseKey]);
+              const displayPath = group.filePath ?? "其他改动";
+              return (
+                <section
+                  key={group.key}
+                  id={anchorId}
+                  className={`as-file-group ${isCollapsed ? "is-collapsed" : ""}`}
+                  data-testid={`diff-file-group-${gi}`}
+                >
+                  <header className="as-file-group-head">
+                    <button
+                      type="button"
+                      className={`as-file-group-toggle ${!isCollapsed ? "is-open" : ""}`}
+                      aria-expanded={!isCollapsed}
+                      data-testid={`diff-file-toggle-${gi}`}
+                      onClick={() =>
+                        setCollapsedFileGroups((prev) => ({
+                          ...prev,
+                          [collapseKey]: !prev[collapseKey],
+                        }))
+                      }
+                    >
+                      <IconChevronDown />
+                      <span className="as-file-group-path" title={displayPath}>
+                        {displayPath}
                       </span>
-                      {!isToolHunk && hunk.section_label && (
-                        <span className="as-hunk-section" title={hunk.section_label}>
-                          {hunk.section_label}
-                        </span>
-                      )}
-                      {hunkLinks.map((lnk, li) => (
+                    </button>
+                    <div className="as-file-group-meta">
+                      <span className="as-delta">
+                        <span className="as-delta-add">+{group.addedLines}</span>
+                        <span className="as-delta-del">-{group.removedLines}</span>
+                      </span>
+                      <span className="as-hunk-count">{group.items.length} 处</span>
+                      {group.fileUrl && (
                         <button
-                          key={li}
                           type="button"
                           className="as-hunk-src-link"
-                          data-testid={`hunk-link-${hunk.hunk_id}-${li}`}
-                          onClick={() => onOpenLink(lnk.href)}
-                          title={lnk.href}
+                          data-testid={`diff-file-link-${gi}`}
+                          onClick={() => onOpenLink(group.fileUrl!)}
+                          title={group.fileUrl}
                         >
-                          <span>{lnk.text}</span>
+                          <span>打开</span>
                           <IconExternal />
-                        </button>
-                      ))}
-                      {hunkReviews.length > 0 && (
-                        <span className="as-hunk-rev-badge">{hunkReviews.length} 评论</span>
-                      )}
-                    </div>
-                    <div className="as-hunk-actions">
-                      {hunk.translation_status === "pending" && (
-                        <span className="as-hunk-state">翻译中…</span>
-                      )}
-                      {hunk.translation_status === "failed" && (
-                        <button
-                          type="button"
-                          className="as-mini-btn is-error"
-                          onClick={onRetryTranslation}
-                        >
-                          重试译文
-                        </button>
-                      )}
-                      {hasZh && (!showOrig || !(isWide && bilingualWide)) && (
-                        <button
-                          type="button"
-                          className="as-mini-btn"
-                          data-testid={`toggle-orig-${hunk.hunk_id}`}
-                          onClick={() => onToggleHunkOriginal(origKey)}
-                        >
-                          {showOrig ? "收起原文" : "展开原文"}
                         </button>
                       )}
                     </div>
                   </header>
-
-                  {hunkNote && (
-                    <div className="as-hunk-note" data-testid={`hunk-note-${hunk.hunk_id}`}>
-                      {renderMarkdownText(hunkNote)}
+                  {!isCollapsed && (
+                    <div className="as-file-group-body">
+                      {group.items.map((item) => renderHunk(item.hunk, item.globalIndex))}
                     </div>
                   )}
-
-                  <div className={`as-hunk-body-wrap ${isClamped ? "is-clamped" : ""}`}>
-                    {isWide && bilingualWide && hasZh && showOrig ? (
-                      <div className="as-bilingual-grid" data-testid="bilingual-grid">
-                        <div className="as-diff-col">
-                          <div className="as-col-label">中文译文</div>
-                          <UnifiedSegmentBlocks
-                            hunkId={hunk.hunk_id}
-                            lang="zh"
-                            beforeSegs={zhInline.beforeSegments}
-                            afterSegs={zhInline.afterSegments}
-                            mono={false}
-                            primaryTestIdSide={primarySide}
-                            activeAnchor={composerAnchor}
-                            onCommentBlock={(side) => openComposerFor(hunk.hunk_id, side, "zh")}
-                          />
-                        </div>
-                        <div className="as-diff-col">
-                          <div className="as-col-label">英文原文</div>
-                          <UnifiedSegmentBlocks
-                            hunkId={hunk.hunk_id}
-                            lang="en"
-                            beforeSegs={hunk.before_segments}
-                            afterSegs={hunk.after_segments}
-                            mono
-                            activeAnchor={composerAnchor}
-                            onCommentBlock={(side) => openComposerFor(hunk.hunk_id, side, "en")}
-                          />
-                        </div>
-                      </div>
-                    ) : (
-                      <div className="as-unified-body" data-testid={`unified-body-${hunk.hunk_id}`}>
-                        {hasZh ? (
-                          <>
-                            <UnifiedSegmentBlocks
-                              hunkId={hunk.hunk_id}
-                              lang="zh"
-                              beforeSegs={zhInline.beforeSegments}
-                              afterSegs={zhInline.afterSegments}
-                              mono={false}
-                              primaryTestIdSide={primarySide}
-                              activeAnchor={composerAnchor}
-                              onCommentBlock={(side) => openComposerFor(hunk.hunk_id, side, "zh")}
-                            />
-                            {showOrig && (
-                              <div
-                                className="as-orig-drawer"
-                                data-testid={`orig-drawer-${hunk.hunk_id}`}
-                              >
-                                <div className="as-col-label">英文原文</div>
-                                <UnifiedSegmentBlocks
-                                  hunkId={hunk.hunk_id}
-                                  lang="en"
-                                  beforeSegs={hunk.before_segments}
-                                  afterSegs={hunk.after_segments}
-                                  mono
-                                  activeAnchor={composerAnchor}
-                                  onCommentBlock={(side) =>
-                                    openComposerFor(hunk.hunk_id, side, "en")
-                                  }
-                                />
-                              </div>
-                            )}
-                          </>
-                        ) : (
-                          <UnifiedSegmentBlocks
-                            hunkId={hunk.hunk_id}
-                            lang="en"
-                            beforeSegs={hunk.before_segments}
-                            afterSegs={hunk.after_segments}
-                            mono
-                            primaryTestIdSide={primarySide}
-                            activeAnchor={composerAnchor}
-                            onCommentBlock={(side) => openComposerFor(hunk.hunk_id, side, "en")}
-                          />
-                        )}
-                      </div>
-                    )}
-                    {isClamped && <div className="as-hunk-fade" aria-hidden="true" />}
-                  </div>
-
-                  {isOversized && (
-                    <button
-                      type="button"
-                      className="as-hunk-expand-btn"
-                      data-testid={`toggle-expand-${hunk.hunk_id}`}
-                      onClick={() =>
-                        setExpandedLargeHunks((prev) => ({
-                          ...prev,
-                          [largeKey]: !prev[largeKey],
-                        }))
-                      }
-                    >
-                      {isClamped
-                        ? maxLines > 18
-                          ? `展开全部（共 ${maxLines} 行）`
-                          : "展开长改动"
-                        : "收起长改动"}
-                    </button>
-                  )}
-
-                  {isComposing && composerAnchor && (
-                    <div className="as-composer" data-testid={`comment-composer-${hunk.hunk_id}`}>
-                      <div className="as-composer-anchor">
-                        <span>
-                          {locText} · {composerAnchor.side === "after" ? "改动后" : "改动前"}
-                        </span>
-                        {composerAnchor.selectedQuote && (
-                          <span className="as-composer-quote" title={composerAnchor.selectedQuote}>
-                            「{composerAnchor.selectedQuote}」
-                          </span>
-                        )}
-                      </div>
-                      <textarea
-                        className="as-textarea"
-                        data-testid={`comment-input-${hunk.hunk_id}`}
-                        rows={2}
-                        autoFocus
-                        placeholder={
-                          submitMode === "context"
-                            ? "写下评论（⌘+Enter 加入对话）…"
-                            : "写下评论（⌘+Enter 添加）…"
-                        }
-                        value={draftText}
-                        onChange={(e) => setDraftText(e.target.value)}
-                        onKeyDown={(e) => {
-                          if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
-                            e.preventDefault();
-                            void handleSubmit(hunk);
-                          } else if (e.key === "Escape") {
-                            setComposerAnchor(null);
-                          }
-                        }}
-                      />
-                      <div className="as-composer-actions">
-                        <button
-                          type="button"
-                          className="as-ghost-btn"
-                          onClick={() => setComposerAnchor(null)}
-                        >
-                          <IconX /> 取消
-                        </button>
-                        <div className="as-composer-submit">
-                          {submitMode === "context" ? (
-                            <button
-                              type="button"
-                              className="as-btn-primary"
-                              data-testid={`btn-add-context-${hunk.hunk_id}`}
-                              disabled={!draftText.trim() || submitting}
-                              onClick={() => void handleSubmit(hunk)}
-                            >
-                              <IconPlus /> 加入对话
-                            </button>
-                          ) : (
-                            <button
-                              type="button"
-                              className="as-btn-primary"
-                              data-testid={`btn-copy-review-${hunk.hunk_id}`}
-                              disabled={!draftText.trim() || submitting}
-                              onClick={() => void handleSubmit(hunk)}
-                            >
-                              <IconCheck /> 添加评论
-                            </button>
-                          )}
-                        </div>
-                      </div>
-                    </div>
-                  )}
-
-                  {hunkReviews.length > 0 && (
-                    <div className="as-review-list" data-testid={`review-list-${hunk.hunk_id}`}>
-                      {hunkReviews.map((rev) => {
-                        const inQueue = queuedReviewIds.has(rev.id);
-                        return (
-                          <div key={rev.id} className="as-review-item">
-                            <span className="as-review-body">{rev.body}</span>
-                            {inQueue && <span className="as-review-queued">已加入对话</span>}
-                            <button
-                              type="button"
-                              className="as-review-del"
-                              aria-label="删除评论"
-                              title="删除评论"
-                              onClick={() => void onDeleteComment(rev.id)}
-                            >
-                              <IconX />
-                            </button>
-                          </div>
-                        );
-                      })}
-                    </div>
-                  )}
-                </div>
-              </section>
-            );
-          })}
+                </section>
+              );
+            })}
+          </div>
+        </>
+      ) : (
+        <div className="as-hunks">
+          {activeDiff.hunks.map((hunk, hunkIdx) => renderHunk(hunk, hunkIdx))}
         </div>
       )}
     </div>

@@ -20,12 +20,14 @@ Use the installed `assay` CLI for all request replay, prompt diff, candidate eva
 2. **Structured Prompt Experiments**:
    ```bash
    assay import <ref_or_file> --title "<short title>" [--conversation-id <conv_id>]
-   assay candidate create <exp_id> --label v1 --instructions-file prompt.txt --rationale "<concise rationale>"
+   assay candidate create <exp_id> --label v1 --instructions-file prompt.txt \
+     [--target-file <path>] [--pr-url <github_pr_url>] [--hunk-file <KEY=PATH>] \
+     --rationale "<concise rationale>"
    assay scenario create <exp_id> --label s1 --assert-tool-called <tool_name>
    assay run <exp_id> --candidate baseline --target <target>
    assay run <exp_id> --candidate v1 --target <target>
    ```
-   Candidate creation returns immediately while changed hunks translate asynchronously in the background.
+   Candidate creation returns immediately while changed hunks translate asynchronously in the background. When a single candidate spans multiple source files, pass `--pr-url` and repeatable `--hunk-file` mappings to enable GitHub-style per-file grouping and clickable `#diff-<sha256>` file anchors in the Diff UI.
 
 3. **Tool Continuation**:
    ```bash

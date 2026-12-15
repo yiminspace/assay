@@ -20,12 +20,14 @@ description: 回放 LLM 请求（兼容 Responses 与 Chat Completions）、创�
 2. **结构化 Prompt 对照实验**：
    ```bash
    assay import <ref_or_file> --title "<简短中文标题>" [--conversation-id <conv_id>]
-   assay candidate create <exp_id> --label v1 --instructions-file prompt.txt --rationale "<简明改动理由>"
+   assay candidate create <exp_id> --label v1 --instructions-file prompt.txt \
+     [--target-file <path>] [--pr-url <github_pr_url>] [--hunk-file <KEY=PATH>] \
+     --rationale "<简明改动理由>"
    assay scenario create <exp_id> --label s1 --assert-tool-called <tool_name>
    assay run <exp_id> --candidate baseline --target <target>
    assay run <exp_id> --candidate v1 --target <target>
    ```
-   创建候选后命令会立即返回，变更 hunk 会在后台异步翻译并按哈希缓存，不阻塞主任务。
+   创建候选后命令会立即返回，变更 hunk 会在后台异步翻译并按哈希缓存，不阻塞主任务。当单个候选跨越多个源码文件时，可传 `--pr-url` 与可重复的 `--hunk-file`，Diff 界面会自动按文件折叠分组并生成可点击的 GitHub PR `#diff-<sha256>` 锚点链接。
 
 3. **多轮工具续接**：
    ```bash

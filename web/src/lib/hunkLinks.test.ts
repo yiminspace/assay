@@ -157,4 +157,28 @@ describe("resolveHunkLinks", () => {
     );
     expect(matched.map((l) => l.text)).toEqual(["new rule"]);
   });
+
+  it("prepends explicit hunk file_url link and deduplicates against note links", () => {
+    const prFileUrl =
+      "https://github.com/example/repo/pull/42/changes#diff-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const links = resolveHunkLinks(
+      {
+        before_start: 12,
+        before_count: 2,
+        after_start: 12,
+        section_label: "Media Handoff",
+        note: "See [doc](https://github.com/example/repo/blob/main/app/prompts/agent.md#L12).",
+        file_path: "app/prompts/agent.md",
+        file_url: prFileUrl,
+      },
+      [],
+      1,
+      "app/prompts/agent.md",
+    );
+    expect(links.map((l) => l.href)).toEqual([
+      prFileUrl,
+      "https://github.com/example/repo/blob/main/app/prompts/agent.md#L12",
+    ]);
+    expect(links[0]?.text).toBe("agent.md");
+  });
 });

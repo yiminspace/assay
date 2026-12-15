@@ -61,6 +61,8 @@ export interface DiffHunk {
   translation_error?: string | null;
   section_label?: string | null;
   note?: string | null;
+  file_path?: string | null;
+  file_url?: string | null;
 }
 
 export type CandidateKind = "change" | "replay";
@@ -70,6 +72,8 @@ export interface CandidateDiffView {
   label: string;
   kind?: CandidateKind;
   target_file?: string | null;
+  target_file_url?: string | null;
+  pr_url?: string | null;
   parent_id?: string | null;
   base_label?: string | null;
   rationale: string;

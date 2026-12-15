@@ -7,7 +7,7 @@ import type {
 import { isAdhocReplayDetail, summarizeRunBadge } from "../lib/allDiffs";
 import type { OriginalCollapseState } from "../lib/originalCollapse";
 import { DiffView } from "./DiffView";
-import { IconChevronDown } from "./Icons";
+import { IconChevronDown, IconExternal } from "./Icons";
 
 interface AllDiffsViewProps {
   experiments: ExperimentSummary[];
@@ -116,6 +116,7 @@ export function AllDiffsView({
     return (
       <section
         key={summary.id}
+        id={`agg-exp-${summary.id}`}
         className={`as-agg-section ${isSecondary ? "is-replay" : ""}`}
         data-testid={`agg-exp-${summary.id}`}
       >
@@ -214,6 +215,55 @@ export function AllDiffsView({
 
   return (
     <div className="as-agg-list" data-testid="all-diffs-view">
+      {primaryItems.length > 1 && (
+        <div className="as-file-jump-bar" data-testid="agg-file-jump-bar">
+          <span className="as-file-jump-label">文件 ({primaryItems.length})</span>
+          {primaryItems.map(({ summary, detail }) => {
+            const adoptedId = detail.adopted_candidate_id ?? summary.adopted_candidate_id ?? null;
+            const overrideCand = selectedCandByExp[summary.id];
+            const active =
+              (overrideCand && detail.diffs.find((d) => d.candidate_id === overrideCand)) ||
+              (adoptedId && detail.diffs.find((d) => d.candidate_id === adoptedId)) ||
+              detail.diffs[detail.diffs.length - 1];
+            const rawPath = active?.target_file ?? null;
+            const label = rawPath ? rawPath.split("/").pop() || rawPath : summary.title;
+            const fileUrl = active?.target_file_url ?? null;
+            return (
+              <div key={summary.id} className="as-file-jump-item">
+                <button
+                  type="button"
+                  className="as-file-jump-pill"
+                  title={rawPath ?? summary.title}
+                  onClick={() =>
+                    document
+                      .getElementById(`agg-exp-${summary.id}`)
+                      ?.scrollIntoView({ behavior: "smooth", block: "start" })
+                  }
+                >
+                  <span className="as-file-jump-name">{label}</span>
+                  {active && (
+                    <span className="as-delta">
+                      <span className="as-delta-add">+{active.added_lines}</span>
+                      <span className="as-delta-del">-{active.removed_lines}</span>
+                    </span>
+                  )}
+                </button>
+                {fileUrl && (
+                  <button
+                    type="button"
+                    className="as-file-jump-ext"
+                    title={fileUrl}
+                    aria-label={`在外部打开 ${label}`}
+                    onClick={() => onOpenLink(fileUrl)}
+                  >
+                    <IconExternal />
+                  </button>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
       {primaryItems.map(({ summary, detail }) => renderSection(summary, detail, false))}
 
       {secondaryItems.length > 0 && (
