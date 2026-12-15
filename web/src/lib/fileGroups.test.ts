@@ -85,4 +85,20 @@ describe("groupHunksByFile", () => {
     expect(res.groups).toHaveLength(1);
     expect(res.groups[0].fileUrl).toBe("https://github.com/acme/demo/pull/7/changes#diff-aaa");
   });
+
+  it("normalizes ./ prefixes, redundant slashes, and Windows separators identically to Rust backend", () => {
+    const hunks = [
+      makeHunk("hunk_1", 0, { file_path: "prompts/agent.md" }),
+      makeHunk("hunk_2", 1, { file_path: ".\\prompts\\./agent.md" }),
+    ];
+    const res = groupHunksByFile(
+      hunks,
+      "/./prompts//agent.md/",
+      "https://github.com/acme/demo/pull/7/changes#diff-aaa",
+    );
+    expect(res.grouped).toBe(false);
+    expect(res.groups).toHaveLength(1);
+    expect(res.groups[0].filePath).toBe("prompts/agent.md");
+    expect(res.groups[0].fileUrl).toBe("https://github.com/acme/demo/pull/7/changes#diff-aaa");
+  });
 });

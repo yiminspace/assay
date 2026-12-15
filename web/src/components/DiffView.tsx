@@ -569,7 +569,7 @@ export function DiffView({
               </button>
             )}
           {activeDiff.target_file &&
-            (activeDiff.target_file_url ? (
+            (activeDiff.target_file_url && /^https?:\/\//i.test(activeDiff.target_file_url) ? (
               <button
                 type="button"
                 className="as-badge as-badge-btn as-target-file is-link"
@@ -589,18 +589,20 @@ export function DiffView({
                 {activeDiff.target_file}
               </span>
             ))}
-          {!activeDiff.target_file_url && activeDiff.pr_url && (
-            <button
-              type="button"
-              className="as-badge as-badge-btn as-target-file is-link"
-              data-testid="diff-pr-link"
-              onClick={() => onOpenLink(activeDiff.pr_url!)}
-              title={`在外部打开 PR：${activeDiff.pr_url}`}
-            >
-              <span>PR</span>
-              <IconExternal />
-            </button>
-          )}
+          {!activeDiff.target_file_url &&
+            activeDiff.pr_url &&
+            /^https?:\/\//i.test(activeDiff.pr_url) && (
+              <button
+                type="button"
+                className="as-badge as-badge-btn as-target-file is-link"
+                data-testid="diff-pr-link"
+                onClick={() => onOpenLink(activeDiff.pr_url!)}
+                title={`在外部打开 PR：${activeDiff.pr_url}`}
+              >
+                <span>PR</span>
+                <IconExternal />
+              </button>
+            )}
           {activeDiff.base_label && (
             <span
               className="as-badge is-base"
@@ -727,7 +729,7 @@ export function DiffView({
                   <header className="as-file-group-head">
                     <button
                       type="button"
-                      className="as-file-group-toggle"
+                      className={`as-file-group-toggle ${!isCollapsed ? "is-open" : ""}`}
                       aria-expanded={!isCollapsed}
                       data-testid={`diff-file-toggle-${gi}`}
                       onClick={() =>
@@ -737,9 +739,7 @@ export function DiffView({
                         }))
                       }
                     >
-                      <span className={`as-file-group-chevron ${isCollapsed ? "is-collapsed" : ""}`}>
-                        <IconChevronDown />
-                      </span>
+                      <IconChevronDown />
                       <span className="as-file-group-path" title={displayPath}>
                         {displayPath}
                       </span>

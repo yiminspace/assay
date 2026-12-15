@@ -698,10 +698,21 @@ async fn handle_candidate(
                 .target_file
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty());
-            patch.pr_url = c
+            patch.pr_url = match c
                 .pr_url
                 .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty());
+                .filter(|s| !s.is_empty())
+            {
+                Some(raw) => {
+                    let valid = assay_core::diff::sanitize_http_url(&raw).ok_or_else(|| {
+                        AssayError::Validation(format!(
+                            "invalid --pr-url '{raw}': must be an http:// or https:// URL"
+                        ))
+                    })?;
+                    Some(valid)
+                }
+                None => None,
+            };
             patch.hunk_notes = parse_kv_pairs(&c.hunk_notes)?;
             patch.hunk_files = parse_kv_pairs(&c.hunk_files)?;
             let rationale = if let Some(path) = c.rationale_file {

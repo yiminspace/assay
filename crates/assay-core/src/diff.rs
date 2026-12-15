@@ -536,6 +536,25 @@ fn compute_tool_schema_hunks(
     (hunks, added, removed)
 }
 
+fn is_positional_meta_key(key: &str) -> bool {
+    if key.chars().all(|c| c.is_ascii_digit()) {
+        return true;
+    }
+    if let Some(rest) = key.strip_prefix("hunk_")
+        && !rest.is_empty()
+        && rest.chars().all(|c| c.is_ascii_digit())
+    {
+        return true;
+    }
+    if let Some(rest) = key.strip_prefix('l')
+        && !rest.is_empty()
+        && rest.chars().all(|c| c.is_ascii_digit())
+    {
+        return true;
+    }
+    false
+}
+
 fn match_hunk_meta(hunk: &DiffHunk, map: &BTreeMap<String, String>) -> Option<String> {
     if map.is_empty() {
         return None;
@@ -558,23 +577,46 @@ fn match_hunk_meta(hunk: &DiffHunk, map: &BTreeMap<String, String>) -> Option<St
     }
     if let Some(ref label) = hunk.section_label {
         let lower_label = label.to_lowercase();
+        let mut best: Option<(usize, &String)> = None;
         for (k, v) in map {
             let kl = k.trim().to_lowercase();
-            if !kl.is_empty() && kl != "*" && lower_label.contains(&kl) {
-                return Some(v.clone());
+            if kl.is_empty() || kl == "*" || is_positional_meta_key(&kl) {
+                continue;
             }
+            if lower_label.contains(&kl) {
+                let score = kl.len();
+                if best.is_none_or(|(best_len, _)| score > best_len) {
+                    best = Some((score, v));
+                }
+            }
+        }
+        if let Some((_, v)) = best {
+            return Some(v.clone());
         }
     }
     map.get("*").cloned()
 }
 
 pub fn normalize_repo_path(path: &str) -> String {
-    let trimmed = path.trim().replace('\\', "/");
-    let stripped = trimmed
-        .trim_start_matches("./")
-        .trim_start_matches('/')
-        .trim_end_matches('/');
-    stripped.to_string()
+    path.trim()
+        .replace('\\', "/")
+        .split('/')
+        .filter(|seg| !seg.is_empty() && *seg != ".")
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+pub fn sanitize_http_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parsed = url::Url::parse(trimmed).ok()?;
+    if parsed.scheme() != "http" && parsed.scheme() != "https" {
+        return None;
+    }
+    parsed.host_str()?;
+    Some(trimmed.to_string())
 }
 
 /// Build a GitHub Pull Request file diff anchor URL (`.../pull/<num>/changes#diff-<sha256(path)>`).
@@ -855,6 +897,11 @@ pub fn build_candidate_diff_view_against(
         .as_deref()
         .map(normalize_repo_path)
         .filter(|s| !s.is_empty());
+    let safe_pr_url = candidate
+        .patch
+        .pr_url
+        .as_deref()
+        .and_then(sanitize_http_url);
 
     // Attach optional explicit per-hunk notes, file paths, and PR/file source links
     for hunk in &mut hunks {
@@ -870,7 +917,7 @@ pub fn build_candidate_diff_view_against(
         let resolved_file = explicit_file
             .or(note_file)
             .or_else(|| normalized_target_file.clone());
-        let resolved_url = match (candidate.patch.pr_url.as_deref(), resolved_file.as_deref()) {
+        let resolved_url = match (safe_pr_url.as_deref(), resolved_file.as_deref()) {
             (Some(pr), Some(path)) => github_pr_file_diff_url(pr, path).or(note_url),
             _ => note_url,
         };
@@ -878,10 +925,7 @@ pub fn build_candidate_diff_view_against(
         hunk.file_url = resolved_url;
     }
 
-    let target_file_url = match (
-        candidate.patch.pr_url.as_deref(),
-        normalized_target_file.as_deref(),
-    ) {
+    let target_file_url = match (safe_pr_url.as_deref(), normalized_target_file.as_deref()) {
         (Some(pr), Some(path)) => github_pr_file_diff_url(pr, path),
         _ => None,
     };
@@ -932,7 +976,7 @@ pub fn build_candidate_diff_view_against(
         kind: effective_kind,
         target_file: candidate.patch.target_file.clone(),
         target_file_url,
-        pr_url: candidate.patch.pr_url.clone(),
+        pr_url: safe_pr_url,
         parent_id: candidate.parent_id.clone(),
         base_label,
         rationale: candidate.rationale.clone(),
@@ -1476,6 +1520,62 @@ mod tests {
         assert_eq!(
             view.hunks[2].file_url,
             github_pr_file_diff_url("https://github.com/acme/demo/pull/99", "toolsets/launch.py")
+        );
+    }
+
+    #[test]
+    fn match_hunk_meta_skips_positional_keys_in_label_match_and_prefers_longer_keys() {
+        assert_eq!(
+            normalize_repo_path("/./prompts//./agent.md/"),
+            "prompts/agent.md"
+        );
+        assert_eq!(sanitize_http_url("javascript:alert(1)"), None);
+        assert_eq!(
+            sanitize_http_url("https://github.com/acme/demo/pull/99").as_deref(),
+            Some("https://github.com/acme/demo/pull/99")
+        );
+
+        let hunk = DiffHunk {
+            hunk_id: "hunk_3".to_string(),
+            content_hash: "h".to_string(),
+            index: 2,
+            before_start: 0,
+            before_count: 1,
+            after_start: 0,
+            after_count: 1,
+            collapsed_before_lines: 0,
+            before: "a".to_string(),
+            after: "b".to_string(),
+            before_segments: vec![],
+            after_segments: vec![],
+            translation_status: TranslationStatus::Pending,
+            before_zh: String::new(),
+            after_zh: String::new(),
+            translation_error: None,
+            section_label: Some("工具 · launch_app.description · L12".to_string()),
+            note: None,
+            file_path: None,
+            file_url: None,
+        };
+        let mut map = BTreeMap::new();
+        map.insert("1".to_string(), "prompts/first.md".to_string());
+        map.insert("L1".to_string(), "prompts/line1.md".to_string());
+        map.insert("app".to_string(), "toolsets/generic.py".to_string());
+        map.insert("launch_app".to_string(), "toolsets/launch.py".to_string());
+        map.insert("*".to_string(), "prompts/fallback.md".to_string());
+        // Neither "1" nor "L1" may match "L12"; "launch_app" must beat shorter "app".
+        assert_eq!(
+            match_hunk_meta(&hunk, &map).as_deref(),
+            Some("toolsets/launch.py")
+        );
+
+        let mut pos_only = BTreeMap::new();
+        pos_only.insert("1".to_string(), "prompts/first.md".to_string());
+        pos_only.insert("L1".to_string(), "prompts/line1.md".to_string());
+        pos_only.insert("*".to_string(), "prompts/fallback.md".to_string());
+        assert_eq!(
+            match_hunk_meta(&hunk, &pos_only).as_deref(),
+            Some("prompts/fallback.md")
         );
     }
 }

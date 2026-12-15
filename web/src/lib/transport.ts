@@ -206,6 +206,7 @@ class HttpTransport implements AssayTransport {
   }
 
   async openLink(url: string): Promise<void> {
+    if (!/^https?:\/\//i.test(url)) return;
     window.open(url, "_blank", "noopener,noreferrer");
   }
 }
@@ -410,6 +411,7 @@ class McpAppTransport implements AssayTransport {
   }
 
   async openLink(url: string): Promise<void> {
+    if (!/^https?:\/\//i.test(url)) return;
     try {
       await this.app.openLink({ url });
     } catch {

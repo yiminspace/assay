@@ -21,8 +21,13 @@ export interface FileGroupingResult {
 }
 
 function normalizePath(path?: string | null): string | null {
-  const trimmed = path?.trim().replace(/^\/+/, "").replace(/\/+$/, "");
-  return trimmed ? trimmed : null;
+  const normalized = path
+    ?.trim()
+    .replace(/\\/g, "/")
+    .split("/")
+    .filter((seg) => seg.length > 0 && seg !== ".")
+    .join("/");
+  return normalized ? normalized : null;
 }
 
 export function groupHunksByFile(
