@@ -47,8 +47,16 @@ const HEX_COLOR_RE = /#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-
 const CSS_COLOR_DECL_RE = /^\s*(?:--[\w-]+|color|background(?:-color)?|border(?:-(?:top|right|bottom|left))?(?:-color)?|outline(?:-color)?|fill|stroke|caret-color|accent-color|text-decoration-color|box-shadow|text-shadow)\s*:\s*([^;{}]+)/i;
 const JSX_COLOR_STYLE_RE = /\b(?:color|background|backgroundColor|borderColor|borderTopColor|borderRightColor|borderBottomColor|borderLeftColor|outlineColor|fill|stroke)\s*[:=]\s*["'`]([^"'`]+)["'`]/g;
 const CSS_VAR_DECL_RE = /(--[a-zA-Z0-9_-]+)\s*:/g;
-const TS_CSS_VAR_SET_RE = /["'`](--[a-zA-Z0-9_-]+)["'`]\s*[:,]/g;
+const TS_CSS_VAR_SET_RE = /(?:\bsetProperty\s*\(\s*["'`](--[a-zA-Z0-9_-]+)["'`]\s*,|["'`](--[a-zA-Z0-9_-]+)["'`]\s*:)/g;
 const CSS_VAR_REF_RE = /var\(\s*(--[a-zA-Z0-9_-]+)\s*([,)])/g;
+
+function lineNumberAt(source, index) {
+  let line = 1;
+  for (let i = 0; i < index; i += 1) {
+    if (source.charCodeAt(i) === 10) line += 1;
+  }
+  return line;
+}
 
 export function stripComments(source, isCss) {
   let out = "";
@@ -191,7 +199,8 @@ function extractDeclaredCssVars(source, isCss) {
   re.lastIndex = 0;
   let match;
   while ((match = re.exec(stripped)) !== null) {
-    vars.add(match[1]);
+    const varName = match[1] ?? match[2];
+    if (varName) vars.add(varName);
   }
   return vars;
 }
@@ -232,22 +241,18 @@ export function collectDeclaredCssVars(srcDir) {
 export function checkCssCustomProperties(source, filename, declaredVars) {
   const isCss = filename.endsWith(".css");
   const stripped = stripComments(source, isCss);
-  const lines = stripped.split("\n");
   const errors = [];
 
-  for (let idx = 0; idx < lines.length; idx += 1) {
-    const line = lines[idx];
-    const lineNo = idx + 1;
-    CSS_VAR_REF_RE.lastIndex = 0;
-    let match;
-    while ((match = CSS_VAR_REF_RE.exec(line)) !== null) {
-      const varName = match[1];
-      const delimiter = match[2];
-      if (delimiter === ")" && !declaredVars.has(varName)) {
-        errors.push(
-          `${filename}:${lineNo}: undefined CSS custom property '${varName}' without fallback (declare in CSS or use a Voyage token)`,
-        );
-      }
+  CSS_VAR_REF_RE.lastIndex = 0;
+  let match;
+  while ((match = CSS_VAR_REF_RE.exec(stripped)) !== null) {
+    const varName = match[1];
+    const delimiter = match[2];
+    if (delimiter === ")" && !declaredVars.has(varName)) {
+      const lineNo = lineNumberAt(stripped, match.index);
+      errors.push(
+        `${filename}:${lineNo}: undefined CSS custom property '${varName}' without fallback (declare in CSS or use a Voyage token)`,
+      );
     }
   }
   return errors;
