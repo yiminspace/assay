@@ -11,16 +11,7 @@ use assay_core::{
     extract_run_messages, now_iso, resolve_candidate_base_request,
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
-use serde::Deserialize;
 use serde_json::Value;
-
-#[derive(Debug, Default, Deserialize)]
-struct PatchTreeMeta {
-    #[serde(default)]
-    kind: CandidateKind,
-    #[serde(default)]
-    target_file: Option<String>,
-}
 
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS experiments (
@@ -515,19 +506,22 @@ impl AssayStore {
         let mut out = Vec::new();
         for item in rows {
             let (id, label, parent_id, patch_s) = item.map_err(sql_err)?;
-            let meta: PatchTreeMeta = serde_json::from_str(&patch_s).unwrap_or_default();
-            let kind = if meta.kind == CandidateKind::Replay || label == "replay" {
+            let patch: CandidatePatch = serde_json::from_str(&patch_s).unwrap_or_default();
+            let kind = if patch.kind == CandidateKind::Replay || label == "replay" {
                 CandidateKind::Replay
             } else {
                 CandidateKind::Change
             };
+            let no_change =
+                kind == CandidateKind::Change && parent_id.is_none() && patch.is_no_change();
             let (rc, pc, fc) = run_stats.get(&id).copied().unwrap_or((0, 0, 0));
             out.push(CandidateTreeNode {
                 id,
                 label,
                 parent_id,
                 kind,
-                target_file: meta.target_file,
+                target_file: patch.target_file,
+                no_change,
                 run_count: rc,
                 passed_count: pc,
                 failed_count: fc,
@@ -1361,5 +1355,35 @@ mod tests {
             )
             .unwrap_err();
         assert!(matches!(err, AssayError::Validation(_)));
+
+        // No-change candidate (reverted to baseline) is marked `no_change: true` in tree summary
+        let no_change_cand = Candidate {
+            id: new_id("cand"),
+            experiment_id: exp_id.clone(),
+            label: "v3 · revert to baseline".into(),
+            parent_id: None,
+            patch: CandidatePatch {
+                target_file: Some("prompts/test.md".into()),
+                ..Default::default()
+            },
+            rationale: "Drop edit in v3".into(),
+            created_at: now_iso(),
+        };
+        store.insert_candidate(&no_change_cand).unwrap();
+        let summaries2 = store.list_experiments(Some("conv_1"), 10).unwrap();
+        let nc_node = summaries2[0]
+            .candidates
+            .iter()
+            .find(|n| n.id == no_change_cand.id)
+            .unwrap();
+        assert!(nc_node.no_change);
+        assert!(
+            !summaries2[0]
+                .candidates
+                .iter()
+                .find(|n| n.id == cand.id)
+                .unwrap()
+                .no_change
+        );
     }
 }

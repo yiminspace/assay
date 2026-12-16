@@ -4,7 +4,7 @@ import type {
   ExperimentSummary,
   HostCapabilities,
 } from "../types";
-import { isAdhocReplayDetail, summarizeRunBadge } from "../lib/allDiffs";
+import { isAdhocReplayDetail, isNoChangeDiff, summarizeRunBadge } from "../lib/allDiffs";
 import type { OriginalCollapseState } from "../lib/originalCollapse";
 import { DiffView } from "./DiffView";
 import { IconChevronDown, IconExternal } from "./Icons";
@@ -228,11 +228,12 @@ export function AllDiffsView({
             const rawPath = active?.target_file ?? null;
             const label = rawPath ? rawPath.split("/").pop() || rawPath : summary.title;
             const fileUrl = active?.target_file_url ?? null;
+            const activeNoChange = active ? isNoChangeDiff(active) : false;
             return (
               <div key={summary.id} className="as-file-jump-item">
                 <button
                   type="button"
-                  className="as-file-jump-pill"
+                  className={`as-file-jump-pill ${activeNoChange ? "is-no-change" : ""}`}
                   title={rawPath ?? summary.title}
                   onClick={() =>
                     document
@@ -241,12 +242,15 @@ export function AllDiffsView({
                   }
                 >
                   <span className="as-file-jump-name">{label}</span>
-                  {active && (
-                    <span className="as-delta">
-                      <span className="as-delta-add">+{active.added_lines}</span>
-                      <span className="as-delta-del">-{active.removed_lines}</span>
-                    </span>
-                  )}
+                  {active &&
+                    (activeNoChange ? (
+                      <span className="as-delta-none">无改动</span>
+                    ) : (
+                      <span className="as-delta">
+                        <span className="as-delta-add">+{active.added_lines}</span>
+                        <span className="as-delta-del">-{active.removed_lines}</span>
+                      </span>
+                    ))}
                 </button>
                 {fileUrl && (
                   <button

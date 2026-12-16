@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { ExperimentDetail, RunRecord } from "../types";
-import { isAdhocReplayDetail, summarizeRunBadge } from "../lib/allDiffs";
+import { isAdhocReplayDetail, isNoChangeDiff, summarizeRunBadge } from "../lib/allDiffs";
 
 function makeRun(status: string): RunRecord {
   return {
@@ -75,5 +75,20 @@ describe("AllDiffsView helpers", () => {
       label: "1 运行",
       tone: "neutral",
     });
+  });
+
+  it("identifies zero-diff formal candidates as no-change while excluding replays and edited candidates", () => {
+    const base = makeDetail(["v2 · revert"]).diffs[0];
+    expect(isNoChangeDiff({ ...base, added_lines: 0, removed_lines: 0 })).toBe(true);
+    expect(isNoChangeDiff({ ...base, added_lines: 1, removed_lines: 0 })).toBe(false);
+    expect(
+      isNoChangeDiff({ ...base, added_lines: 0, removed_lines: 0, other_changes: ["temperature = 0"] }),
+    ).toBe(false);
+    expect(
+      isNoChangeDiff({ ...base, kind: "replay", added_lines: 0, removed_lines: 0 }),
+    ).toBe(false);
+    expect(
+      isNoChangeDiff({ ...base, label: "replay", added_lines: 0, removed_lines: 0 }),
+    ).toBe(false);
   });
 });

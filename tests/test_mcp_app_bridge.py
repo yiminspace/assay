@@ -193,14 +193,19 @@ def test_mcp_app_bridge_send_message_and_model_context() -> None:
                 assert "第一处改动的审阅建议" in ctx_text
                 assert exp1 in ctx_text
 
-                # 2. Add a second comment on hunk 2 -> accumulates both into ui/update-model-context
+                # 2. Add a second comment on hunk 2 using Shift+Enter for newline + Enter to submit
                 app_frame.locator('[data-testid="open-comment-hunk_2"]').click()
-                app_frame.locator('[data-testid="comment-input-hunk_2"]').fill("第二处改动补充说明")
-                app_frame.locator('[data-testid="btn-add-context-hunk_2"]').click()
+                hunk2_input = app_frame.locator('[data-testid="comment-input-hunk_2"]')
+                hunk2_input.fill("第二处改动补充说明")
+                hunk2_input.press("Shift+Enter")
+                hunk2_input.type("第二行补充细节")
+                assert hunk2_input.input_value() == "第二处改动补充说明\n第二行补充细节"
+                assert len(context_updates) == 1
+                hunk2_input.press("Enter")
                 app_frame.locator("text=已加入对话 (2)").wait_for(timeout=5000)
                 assert len(context_updates) == 2
                 assert len(context_updates[1]["content"]) == 2
-                assert "第二处改动补充说明" in context_updates[1]["content"][1]["text"]
+                assert "第二处改动补充说明\n第二行补充细节" in context_updates[1]["content"][1]["text"]
                 assert len(sent_messages) == 0
 
                 browser.close()

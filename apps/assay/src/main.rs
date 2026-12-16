@@ -240,6 +240,9 @@ struct CandidateCreateCmd {
     /// Optional per-hunk repository-relative file path (KEY=PATH, repeatable; KEY can be 1, L13, tool name, or *)
     #[arg(long = "hunk-file")]
     hunk_files: Vec<String>,
+    /// Explicitly record a no-change / reverted revision matching baseline (no file edits to land)
+    #[arg(long)]
+    no_change: bool,
     /// Wait synchronously for translation instead of running in background
     #[arg(long)]
     sync_translate: bool,
@@ -684,6 +687,19 @@ async fn handle_candidate(
         CandidateSub::Create(c) => {
             let c = *c;
             let _ = store.get_experiment(&c.experiment_id)?;
+            if c.no_change
+                && (c.parent.is_some()
+                    || c.instructions.is_some()
+                    || c.instructions_file.is_some()
+                    || !c.body_set.is_empty()
+                    || !c.body_del.is_empty()
+                    || c.input_text.is_some())
+            {
+                return Err(AssayError::Validation(
+                    "--no-change cannot be combined with --parent, --instructions, --instructions-file, --body-set, --body-del, or --input-text"
+                        .into(),
+                ));
+            }
             let mut patch = build_patch_from_flags(
                 c.instructions,
                 c.instructions_file,
@@ -694,10 +710,21 @@ async fn handle_candidate(
                 &[],
             )?;
             patch.kind = assay_core::CandidateKind::Change;
+            let prior_cands = if c.no_change {
+                store.list_candidates(&c.experiment_id)?
+            } else {
+                Vec::new()
+            };
             patch.target_file = c
                 .target_file
                 .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty());
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    prior_cands
+                        .iter()
+                        .rev()
+                        .find_map(|cand| cand.patch.target_file.clone())
+                });
             patch.pr_url = match c
                 .pr_url
                 .map(|s| s.trim().to_string())
@@ -711,7 +738,10 @@ async fn handle_candidate(
                     })?;
                     Some(valid)
                 }
-                None => None,
+                None => prior_cands
+                    .iter()
+                    .rev()
+                    .find_map(|cand| cand.patch.pr_url.clone()),
             };
             patch.hunk_notes = parse_kv_pairs(&c.hunk_notes)?;
             patch.hunk_files = parse_kv_pairs(&c.hunk_files)?;
