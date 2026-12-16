@@ -9,6 +9,8 @@ export function isNoChangeDiff(diff: CandidateDiffView): boolean {
   return (
     diff.kind !== "replay" &&
     diff.label !== "replay" &&
+    !diff.parent_id &&
+    !diff.base_label &&
     diff.hunks.length === 0 &&
     diff.other_changes.length === 0 &&
     diff.added_lines === 0 &&

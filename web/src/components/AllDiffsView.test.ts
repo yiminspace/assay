@@ -90,5 +90,12 @@ describe("AllDiffsView helpers", () => {
     expect(
       isNoChangeDiff({ ...base, label: "replay", added_lines: 0, removed_lines: 0 }),
     ).toBe(false);
+    // Incremental zero-diff child candidate inheriting a parent still carries parent changes
+    expect(
+      isNoChangeDiff({ ...base, parent_id: "cand_v1", added_lines: 0, removed_lines: 0 }),
+    ).toBe(false);
+    expect(
+      isNoChangeDiff({ ...base, base_label: "v1 · initial", added_lines: 0, removed_lines: 0 }),
+    ).toBe(false);
   });
 });
