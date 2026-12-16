@@ -32,6 +32,7 @@ interface DiffViewProps {
   selectedCandidateId: string | null;
   adoptedCandidateId?: string | null;
   missingVersions?: string[];
+  selectionResetNonce?: number;
   onSelectCandidate: (candidateId: string) => void;
   onAdoptCandidate?: (candidateId: string) => void;
   reviews: ReviewComment[];
@@ -63,6 +64,7 @@ export function DiffView({
   selectedCandidateId,
   adoptedCandidateId,
   missingVersions,
+  selectionResetNonce,
   onSelectCandidate,
   onAdoptCandidate,
   reviews,
@@ -104,7 +106,16 @@ export function DiffView({
 
   useEffect(() => {
     setSelectedMissingVersion(null);
-  }, [experimentId, selectedCandidateId]);
+  }, [experimentId, selectedCandidateId, selectionResetNonce]);
+
+  const missingVersionsKey = (missingVersions ?? []).join("\u0000");
+  useEffect(() => {
+    setSelectedMissingVersion((prev) => {
+      if (!prev) return null;
+      const list = missingVersionsKey ? missingVersionsKey.split("\u0000") : [];
+      return list.includes(prev) ? prev : null;
+    });
+  }, [missingVersionsKey]);
 
   const zhSegmentsByHunk = useMemo(() => {
     const map = new Map<
@@ -531,6 +542,10 @@ export function DiffView({
   };
 
   const activeNoChange = isNoChangeDiff(activeDiff);
+  const latestDiff =
+    [...diffs].reverse().find((d) => d.kind !== "replay" && d.label !== "replay") ??
+    diffs[diffs.length - 1] ??
+    activeDiff;
   const hasOtherChangedCandidate = diffs.some(
     (d) => d.candidate_id !== activeDiff.candidate_id && !isNoChangeDiff(d),
   );
@@ -619,9 +634,9 @@ export function DiffView({
               >
                 空
               </span>
-              {activeDiff.target_file && (
-                <span className="as-badge as-target-file" title={activeDiff.target_file}>
-                  {activeDiff.target_file}
+              {latestDiff.target_file && (
+                <span className="as-badge as-target-file" title={latestDiff.target_file}>
+                  {latestDiff.target_file}
                 </span>
               )}
             </div>
@@ -629,7 +644,7 @@ export function DiffView({
           <div className="as-nochange-card" data-testid="diff-missing-version-state">
             <div className="as-nochange-title">此实验没有 {activeMissingVersion} 版本（空）</div>
             <div className="as-nochange-hint">
-              本对话其他实验已包含 {activeMissingVersion}，当前实验最新候选仍为「{activeDiff.label}
+              本对话其他实验已包含 {activeMissingVersion}，当前实验最新候选仍为「{latestDiff.label}
               」。可点击上方版本标签查看已有改动；若 {activeMissingVersion} 已放弃此改动，可点击右上角「放弃」或创建{" "}
               <code>--no-change</code> 候选。
             </div>
