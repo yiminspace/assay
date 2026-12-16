@@ -74,6 +74,22 @@ pub struct CandidatePatch {
     pub hunk_files: BTreeMap<String, String>,
 }
 
+impl CandidatePatch {
+    /// Returns true when this patch makes no request mutations relative to its base.
+    pub fn is_no_change(&self) -> bool {
+        self.instructions.is_none()
+            && self.instructions_replace.is_empty()
+            && self.body_set.is_empty()
+            && self.body_del.is_empty()
+            && self.input_text.is_none()
+            && self.headers.is_empty()
+    }
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Experiment {
     pub id: String,
@@ -107,6 +123,8 @@ pub struct CandidateTreeNode {
     pub kind: CandidateKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_file: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub no_change: bool,
     #[serde(default)]
     pub run_count: usize,
     #[serde(default)]

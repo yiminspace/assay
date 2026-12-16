@@ -186,23 +186,37 @@ export function ExperimentTreeMenu({
                     )}
                   </button>
 
-                  {isAdopted && !discarded && (
-                    <span className="as-tree-adopted-pill" data-testid={`tree-adopted-${node.id}`}>
-                      待落码
-                    </span>
-                  )}
+                  {isAdopted &&
+                    !discarded &&
+                    (node.no_change ? (
+                      <span
+                        className="as-tree-nochange-pill"
+                        data-testid={`tree-adopted-${node.id}`}
+                        title="此版本相对基线无改动，无需修改目标文件"
+                      >
+                        无需落码
+                      </span>
+                    ) : (
+                      <span className="as-tree-adopted-pill" data-testid={`tree-adopted-${node.id}`}>
+                        待落码
+                      </span>
+                    ))}
                   {canAdopt && (
                     <button
                       type="button"
                       className="as-tree-adopt-btn"
                       data-testid={`tree-adopt-${node.id}`}
-                      title="设为该实验的待落码版本"
+                      title={
+                        node.no_change
+                          ? "将此无改动版本设为当前采用版本（不修改目标文件）"
+                          : "设为该实验的待落码版本"
+                      }
                       onClick={(e) => {
                         e.stopPropagation();
                         onAdoptCandidate(exp.id, node.id);
                       }}
                     >
-                      设为待落码
+                      {node.no_change ? "采用（不改）" : "设为待落码"}
                     </button>
                   )}
                 </div>

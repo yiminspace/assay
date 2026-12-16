@@ -440,9 +440,19 @@ def test_browser_diff_translation_runs_and_inline_comment() -> None:
         # Open left-gutter comment composer on hunk 1 and hunk 2 (multi-hunk commenting, no intent toggle)
         page.click('[data-testid="open-comment-hunk_1"]')
         assert page.locator("text=按此修改").count() == 0
-        page.fill('[data-testid="comment-input-hunk_1"]', "第 5 条建议补充失败回退")
-        page.click('[data-testid="btn-copy-review-hunk_1"]')
-        page.wait_for_selector("text=第 5 条建议补充失败回退")
+        # Verify Shift+Enter inserts a newline without submitting, and Enter submits
+        hunk1_input = page.locator('[data-testid="comment-input-hunk_1"]')
+        hunk1_input.fill("第 5 条建议补充失败回退")
+        hunk1_input.press("Shift+Enter")
+        hunk1_input.type("并保留错误原因")
+        assert hunk1_input.input_value() == "第 5 条建议补充失败回退\n并保留错误原因"
+        assert page.locator('[data-testid="comment-composer-hunk_1"]').count() == 1
+        hunk1_input.press("Enter")
+        page.wait_for_selector('[data-testid="review-list-hunk_1"]')
+        page.locator('[data-testid="comment-composer-hunk_1"]').wait_for(state="detached", timeout=5000)
+        review_text = page.locator('[data-testid="review-list-hunk_1"]').inner_text()
+        assert "第 5 条建议补充失败回退" in review_text
+        assert "并保留错误原因" in review_text
 
         page.click('[data-testid="open-comment-hunk_2"]')
         page.fill('[data-testid="comment-input-hunk_2"]', "第 18 条 intent 措辞很清楚")
@@ -889,5 +899,116 @@ def test_browser_multifile_diff_groups_and_pr_links() -> None:
         # Narrow viewport must remain free of horizontal overflow
         overflow = page.evaluate("document.documentElement.scrollWidth - document.documentElement.clientWidth")
         assert overflow <= 1, f"unexpected horizontal overflow on narrow multifile diff: {overflow}px"
+
+        browser.close()
+
+
+def test_browser_single_candidate_tab_and_no_change_revert_candidate() -> None:
+    def seed_no_change_v2(data_dir: pathlib.Path, exp1: str, exp2: str, _cand1: str) -> str:
+        # Seed v1 with explicit --target-file on exp2, leaving exp1 with only 1 candidate
+        subprocess.run(
+            [
+                str(BIN),
+                "--config",
+                str(data_dir / "empty-config.toml"),
+                "--data-dir",
+                str(data_dir),
+                "candidate",
+                "create",
+                exp2,
+                "--label",
+                "v1 · billing wording",
+                "--target-file",
+                "prompts/billing.md",
+                "--instructions",
+                "You are a concise billing specialist. Escalate disputed charges immediately.",
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+
+        # Verify CLI rejects combining --no-change with mutating flags
+        bad = subprocess.run(
+            [
+                str(BIN),
+                "--config",
+                str(data_dir / "empty-config.toml"),
+                "--data-dir",
+                str(data_dir),
+                "candidate",
+                "create",
+                exp2,
+                "--label",
+                "v2 · invalid",
+                "--no-change",
+                "--instructions",
+                "conflict",
+            ],
+            capture_output=True,
+            text=True,
+        )
+        assert bad.returncode != 0
+        assert "--no-change cannot be combined" in (bad.stderr + bad.stdout)
+
+        # Create a valid --no-change v2 on exp2 (auto-inherits target_file from v1)
+        c2 = subprocess.run(
+            [
+                str(BIN),
+                "--config",
+                str(data_dir / "empty-config.toml"),
+                "--data-dir",
+                str(data_dir),
+                "candidate",
+                "create",
+                exp2,
+                "--label",
+                "v2 · 撤回改动（保持原样）",
+                "--no-change",
+                "--rationale",
+                "按审阅意见撤回此处修改，保留基线原文。",
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        created = json.loads(c2.stdout)["candidate"]
+        assert created["patch"].get("target_file") == "prompts/billing.md"
+        assert exp1
+        return created["id"]
+
+    with running_assay_gui(on_seed=seed_no_change_v2) as (base_url, exp1, exp2, _cand1, _cand2), sync_playwright() as p:
+        browser = p.chromium.launch()
+        page = browser.new_page(viewport={"width": 410, "height": 844})
+        page.goto(f"{base_url}/?conversation_id=conv_demo_1", wait_until="domcontentloaded")
+        page.wait_for_selector('[data-testid="all-diffs-view"]')
+
+        # Top file jump bar shows "无改动" for exp2 whose latest adopted candidate is v2 --no-change
+        jump_bar = page.locator('[data-testid="agg-file-jump-bar"]').inner_text()
+        assert "billing.md" in jump_bar
+        assert "无改动" in jump_bar
+
+        # exp2 defaults to v2 (no-change), showing both v1 and v2 tabs, 无需落码 badge, rationale, and no-change card
+        exp2_sec = page.locator(f'[data-testid="agg-exp-{exp2}"]')
+        exp2_sec.locator('[data-testid="cand-tab-0"]').wait_for(timeout=5000)
+        exp2_sec.locator('[data-testid="cand-tab-1"][aria-selected="true"]').wait_for(timeout=5000)
+        assert "无改动" in exp2_sec.locator('[data-testid="cand-tab-1"]').inner_text()
+        exp2_sec.locator('[data-testid="diff-nochange-badge"]').wait_for(timeout=5000)
+        assert "无需落码" in exp2_sec.locator('[data-testid="diff-nochange-badge"]').inner_text()
+        exp2_sec.locator('[data-testid="diff-no-change-state"]').wait_for(timeout=5000)
+        assert "保持原样" in exp2_sec.locator('[data-testid="diff-no-change-state"]').inner_text()
+        assert "按审阅意见撤回此处修改" in exp2_sec.locator('[data-testid="candidate-rationale"]').inner_text()
+
+        # Clicking v1 tab lets the reviewer inspect the historical diff
+        exp2_sec.locator('[data-testid="cand-tab-0"]').click()
+        exp2_sec.locator('[data-testid="hunk-hunk_1"]').wait_for(timeout=5000)
+
+        # exp1 has only 1 candidate, yet still renders its single candidate tab pill consistently
+        exp1_sec = page.locator(f'[data-testid="agg-exp-{exp1}"]')
+        exp1_sec.locator('[data-testid="cand-tab-0"][aria-selected="true"]').wait_for(timeout=5000)
+
+        # No horizontal overflow on narrow viewport
+        overflow = page.evaluate("document.documentElement.scrollWidth - document.documentElement.clientWidth")
+        assert overflow <= 1, f"unexpected horizontal overflow: {overflow}px"
 
         browser.close()

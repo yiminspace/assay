@@ -14,6 +14,7 @@ export interface CandidateTreeNode {
   parent_id?: string | null;
   kind?: CandidateKind;
   target_file?: string | null;
+  no_change?: boolean;
   run_count: number;
   passed_count: number;
   failed_count: number;

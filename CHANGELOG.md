@@ -23,6 +23,7 @@ All notable changes to Assay will be documented in this file.
 - Topbar one-click `收起全部原文` / `展开全部原文` toggle in Diff views (both single-experiment and aggregated `全部改动`), coordinating with per-hunk `收起原文` / `展开原文` controls across narrow and wide layouts.
 - GitHub-style per-file diff grouping and clickable PR/file anchor links: `candidate create --pr-url <URL>` and repeatable `--hunk-file <KEY=PATH>` resolve deterministic GitHub PR file diff anchors (`.../pull/<num>/changes#diff-<sha256>`) on both `target_file` and individual hunks, automatically rendering collapsible per-file group headers and compact file quick-jump navigation bars in single-candidate multi-file diffs and aggregated `全部改动` views.
 - First-class translated diff hunks for textual message and tool-output `body_set` edits (`input.<idx>.*` in Responses API and `messages.<idx>.*` in Chat Completions), automatically resolving tool names from matching `function_call` / `tool_calls` entries and avoiding duplicate hunks for Chat system messages.
+- First-class `--no-change` reverted/unchanged candidates (`assay candidate create --no-change`, auto-inheriting prior `target_file`/`pr_url`) and always-visible candidate tab strips in Diff views, displaying clear `无改动` / `无需落码` badges and baseline-unchanged state cards while keeping earlier revisions inspectable via tabs.
 
 ### Fixed
 - Support `parent_id` candidate chains for both incremental diffing (`build_candidate_diff_view_against`) and replay patch inheritance (`resolve_candidate_base_request`), showing a `基于 <parent>` badge in the diff header so harness setup candidates can be separated from pure code diffs.
@@ -36,3 +37,4 @@ All notable changes to Assay will be documented in this file.
 - Default MCP App `open_assay` updates and experiment switches to the current `adopted_candidate_id` (`待落码`) instead of staying pinned on an older previously viewed candidate.
 - Prefer per-hunk note links over candidate-level `rationale` links in Diff hunk headers (and tighten prompt-hunk fallback matching so unrelated tool/code links are not attached to prompt hunks).
 - Tokenize punctuation separately from words (while keeping backtick code spans atomic and smoothing single-char islands) in `compute_inline_segments` so pure clause insertions after a word (e.g. `executor` → `executor, ...`) no longer highlight the unchanged word as deleted.
+- Submit inline Diff review comments on `Enter` (ignoring IME composition) and insert newlines on `Shift+Enter`, preserving multi-line breaks in rendered comment items.

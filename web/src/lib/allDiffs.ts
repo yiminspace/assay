@@ -1,8 +1,21 @@
-import type { ExperimentDetail, RunRecord } from "../types";
+import type { CandidateDiffView, ExperimentDetail, RunRecord } from "../types";
 
 export interface RunBadgeInfo {
   label: string;
   tone: "pass" | "fail" | "neutral";
+}
+
+export function isNoChangeDiff(diff: CandidateDiffView): boolean {
+  return (
+    diff.kind !== "replay" &&
+    diff.label !== "replay" &&
+    !diff.parent_id &&
+    !diff.base_label &&
+    diff.hunks.length === 0 &&
+    diff.other_changes.length === 0 &&
+    diff.added_lines === 0 &&
+    diff.removed_lines === 0
+  );
 }
 
 export function isAdhocReplayDetail(detail: ExperimentDetail): boolean {

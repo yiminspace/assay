@@ -6,6 +6,8 @@ import type {
   InlineSegment,
   ReviewComment,
 } from "../types";
+import { isNoChangeDiff } from "../lib/allDiffs";
+import { resolveComposerKeyAction } from "../lib/composerKeys";
 import { parseMarkdownLinks } from "../lib/format";
 import { groupHunksByFile } from "../lib/fileGroups";
 import { extractMarkdownLinks, resolveHunkLinks } from "../lib/hunkLinks";
@@ -438,16 +440,23 @@ export function DiffView({
                 autoFocus
                 placeholder={
                   submitMode === "context"
-                    ? "写下评论（⌘+Enter 加入对话）…"
-                    : "写下评论（⌘+Enter 添加）…"
+                    ? "写下评论（Enter 加入对话，Shift+Enter 换行）…"
+                    : "写下评论（Enter 添加，Shift+Enter 换行）…"
                 }
                 value={draftText}
                 onChange={(e) => setDraftText(e.target.value)}
                 onKeyDown={(e) => {
-                  if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+                  const action = resolveComposerKeyAction({
+                    key: e.key,
+                    shiftKey: e.shiftKey,
+                    altKey: e.altKey,
+                    isComposing: e.nativeEvent.isComposing,
+                    keyCode: e.nativeEvent.keyCode,
+                  });
+                  if (action === "submit") {
                     e.preventDefault();
                     void handleSubmit(hunk);
-                  } else if (e.key === "Escape") {
+                  } else if (action === "cancel") {
                     setComposerAnchor(null);
                   }
                 }}
@@ -514,46 +523,71 @@ export function DiffView({
     );
   };
 
+  const activeNoChange = isNoChangeDiff(activeDiff);
+  const hasOtherChangedCandidate = diffs.some(
+    (d) => d.candidate_id !== activeDiff.candidate_id && !isNoChangeDiff(d),
+  );
+
   return (
     <div className="as-diff-view" data-testid="diff-view">
-      {diffs.length > 1 && (
+      {diffs.length > 0 && (
         <div className="as-cand-strip" role="tablist" aria-label="Candidates">
-          {diffs.map((d, idx) => (
-            <button
-              key={d.candidate_id}
-              type="button"
-              role="tab"
-              aria-selected={idx === resolvedIdx}
-              className={`as-chip ${idx === resolvedIdx ? "is-active" : ""}`}
-              data-testid={`cand-tab-${idx}`}
-              onClick={() => {
-                onSelectCandidate(d.candidate_id);
-                setComposerAnchor(null);
-              }}
-            >
-              {adoptedCandidateId && d.candidate_id === adoptedCandidateId && (
-                <span className="as-chip-adopted-dot" title="当前待落码版本">
-                  ●
-                </span>
-              )}
-              <span>{d.label}</span>
-              <span className="as-delta">
-                <span className="as-delta-add">+{d.added_lines}</span>
-                <span className="as-delta-del">-{d.removed_lines}</span>
-              </span>
-            </button>
-          ))}
+          {diffs.map((d, idx) => {
+            const noChange = isNoChangeDiff(d);
+            return (
+              <button
+                key={d.candidate_id}
+                type="button"
+                role="tab"
+                aria-selected={idx === resolvedIdx}
+                className={`as-chip ${idx === resolvedIdx ? "is-active" : ""} ${noChange ? "is-no-change" : ""}`}
+                data-testid={`cand-tab-${idx}`}
+                onClick={() => {
+                  onSelectCandidate(d.candidate_id);
+                  setComposerAnchor(null);
+                }}
+              >
+                {adoptedCandidateId && d.candidate_id === adoptedCandidateId && (
+                  <span
+                    className={`as-chip-adopted-dot ${noChange ? "is-no-change" : ""}`}
+                    title={noChange ? "当前采用版本（无改动，无需落码）" : "当前待落码版本"}
+                  >
+                    ●
+                  </span>
+                )}
+                <span>{d.label}</span>
+                {noChange ? (
+                  <span className="as-delta-none">无改动</span>
+                ) : (
+                  <span className="as-delta">
+                    <span className="as-delta-add">+{d.added_lines}</span>
+                    <span className="as-delta-del">-{d.removed_lines}</span>
+                  </span>
+                )}
+              </button>
+            );
+          })}
         </div>
       )}
 
       <div className="as-meta-bar">
         <div className="as-meta-left">
           <span className="as-cand-title">{activeDiff.label}</span>
-          {adoptedCandidateId && activeDiff.candidate_id === adoptedCandidateId && (
-            <span className="as-badge as-adopted-badge" data-testid="diff-adopted-badge">
-              待落码
-            </span>
-          )}
+          {adoptedCandidateId &&
+            activeDiff.candidate_id === adoptedCandidateId &&
+            (activeNoChange ? (
+              <span
+                className="as-badge as-nochange-badge"
+                data-testid="diff-nochange-badge"
+                title="此版本相对基线无改动，无需修改目标文件"
+              >
+                无需落码
+              </span>
+            ) : (
+              <span className="as-badge as-adopted-badge" data-testid="diff-adopted-badge">
+                待落码
+              </span>
+            ))}
           {onAdoptCandidate &&
             activeDiff.kind !== "replay" &&
             activeDiff.label !== "replay" &&
@@ -563,9 +597,13 @@ export function DiffView({
                 className="as-badge as-badge-btn as-adopt-btn"
                 data-testid="btn-adopt-candidate"
                 onClick={() => onAdoptCandidate(activeDiff.candidate_id)}
-                title="将此版本设为待落码版本"
+                title={
+                  activeNoChange
+                    ? "将此无改动版本设为当前采用版本（不修改目标文件）"
+                    : "将此版本设为待落码版本"
+                }
               >
-                设为待落码
+                {activeNoChange ? "采用（不改）" : "设为待落码"}
               </button>
             )}
           {activeDiff.target_file &&
@@ -612,10 +650,14 @@ export function DiffView({
               基于 {activeDiff.base_label}
             </span>
           )}
-          <span className="as-delta">
-            <span className="as-delta-add">+{activeDiff.added_lines}</span>
-            <span className="as-delta-del">-{activeDiff.removed_lines}</span>
-          </span>
+          {activeNoChange ? (
+            <span className="as-delta-none">无改动</span>
+          ) : (
+            <span className="as-delta">
+              <span className="as-delta-add">+{activeDiff.added_lines}</span>
+              <span className="as-delta-del">-{activeDiff.removed_lines}</span>
+            </span>
+          )}
           {activeDiff.hunks.length > 1 && (
             <span className="as-hunk-count" data-testid="hunk-count">
               {activeDiff.hunks.length} 处改动
@@ -671,7 +713,16 @@ export function DiffView({
       )}
 
       {activeDiff.hunks.length === 0 ? (
-        <div className="as-empty">此候选未修改系统提示词或工具描述正文。</div>
+        activeNoChange ? (
+          <div className="as-nochange-card" data-testid="diff-no-change-state">
+            <div className="as-nochange-title">此版本相对基线无改动（保持原样，无需落码）</div>
+            {hasOtherChangedCandidate && (
+              <div className="as-nochange-hint">可切换上方版本标签回看历史候选改动。</div>
+            )}
+          </div>
+        ) : (
+          <div className="as-empty">此候选未修改系统提示词或工具描述正文。</div>
+        )
       ) : fileGrouping.grouped ? (
         <>
           <nav
