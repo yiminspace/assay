@@ -7,6 +7,11 @@ import type {
   HostCapabilities,
   InitialStatePayload,
 } from "./types";
+import {
+  collectConversationVersionNumbers,
+  computeMissingVersionsForDiffs,
+  isAdhocReplayDetail,
+} from "./lib/allDiffs";
 import { createTransport } from "./lib/transport";
 import { partitionExperimentsForTree } from "./lib/candidateTree";
 import {
@@ -1100,6 +1105,19 @@ export default function App() {
               selectedCandidateId={activeCandId}
               adoptedCandidateId={
                 detail.adoption_status === "discarded" ? null : detail.adopted_candidate_id
+              }
+              missingVersions={
+                conversationId &&
+                detail.adoption_status !== "discarded" &&
+                !isAdhocReplayDetail(detail)
+                  ? computeMissingVersionsForDiffs(
+                      detail.diffs,
+                      collectConversationVersionNumbers(experiments, {
+                        ...detailsByExpId,
+                        [detail.experiment.id]: detail,
+                      }),
+                    )
+                  : []
               }
               onSelectCandidate={handleSelectCandidate}
               onAdoptCandidate={(cid) => handleAdoptCandidate(detail.experiment.id, cid)}

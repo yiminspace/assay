@@ -1,6 +1,14 @@
 import { describe, expect, it } from "vitest";
-import type { ExperimentDetail, RunRecord } from "../types";
-import { isAdhocReplayDetail, isNoChangeDiff, summarizeRunBadge } from "../lib/allDiffs";
+import type { ExperimentDetail, ExperimentSummary, RunRecord } from "../types";
+import {
+  buildCandidateTabItems,
+  collectConversationVersionNumbers,
+  computeMissingVersionsForDiffs,
+  isAdhocReplayDetail,
+  isNoChangeDiff,
+  parseCandidateVersion,
+  summarizeRunBadge,
+} from "../lib/allDiffs";
 
 function makeRun(status: string): RunRecord {
   return {
@@ -97,5 +105,63 @@ describe("AllDiffsView helpers", () => {
     expect(
       isNoChangeDiff({ ...base, base_label: "v1 · initial", added_lines: 0, removed_lines: 0 }),
     ).toBe(false);
+  });
+
+  it("parses vN candidate version prefixes and synthesizes missing sibling version tabs", () => {
+    expect(parseCandidateVersion("v1")).toBe(1);
+    expect(parseCandidateVersion("v2 · 正向表述")).toBe(2);
+    expect(parseCandidateVersion("V3-fix")).toBe(3);
+    expect(parseCandidateVersion("v2修改")).toBe(2);
+    expect(parseCandidateVersion("v2a")).toBeNull();
+    expect(parseCandidateVersion("v0")).toBeNull();
+    expect(parseCandidateVersion("replay")).toBeNull();
+
+    const makeSummary = (id: string, labels: string[], discarded = false): ExperimentSummary => ({
+      id,
+      title: id,
+      labels: {},
+      candidate_count: labels.length,
+      run_count: 0,
+      adoption_status: discarded ? "discarded" : "active",
+      candidates: labels.map((label, i) => ({
+        id: `${id}_c${i}`,
+        label,
+        kind: label === "replay" ? "replay" : "change",
+        run_count: 0,
+        passed_count: 0,
+        failed_count: 0,
+      })),
+      created_at: "2026-12-16T00:00:00Z",
+      updated_at: "2026-12-16T00:00:00Z",
+    });
+
+    const exps = [
+      makeSummary("exp_a", ["v1 · a", "v2 · a refined"]),
+      makeSummary("exp_b", ["v1 · b"]),
+      makeSummary("exp_c", ["v1 · old", "v3 · discarded"], true),
+    ];
+    const convVersions = collectConversationVersionNumbers(exps);
+    expect(convVersions).toEqual([1, 2]);
+
+    const expBDiffs = makeDetail(["v1 · b"]).diffs;
+    const missingB = computeMissingVersionsForDiffs(expBDiffs, convVersions);
+    expect(missingB).toEqual(["v2"]);
+
+    const tabItems = buildCandidateTabItems(expBDiffs, missingB);
+    expect(tabItems.map((t) => (t.kind === "candidate" ? t.diff.label : `missing:${t.version}`))).toEqual([
+      "v1 · b",
+      "missing:v2",
+    ]);
+
+    // Missing earlier version interleaves in numeric order
+    const expV2Only = makeDetail(["v2 · new"]).diffs;
+    const tabItemsV2 = buildCandidateTabItems(expV2Only, ["v1"]);
+    expect(tabItemsV2.map((t) => (t.kind === "candidate" ? t.diff.label : `missing:${t.version}`))).toEqual([
+      "missing:v1",
+      "v2 · new",
+    ]);
+
+    // Non-vN experiments do not get synthetic version tabs
+    expect(computeMissingVersionsForDiffs(makeDetail(["custom-a"]).diffs, convVersions)).toEqual([]);
   });
 });
