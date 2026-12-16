@@ -2888,6 +2888,18 @@ body,
   border-style: dashed;
 }
 
+.as-chip.is-missing-version {
+  border-style: dashed;
+  color: var(--fg3);
+  background: transparent;
+}
+
+.as-chip.is-missing-version.is-active {
+  border-color: var(--acc);
+  background: var(--sel-bg);
+  color: var(--fg);
+}
+
 .as-chip-adopted-dot.is-no-change {
   color: var(--fg3);
 }

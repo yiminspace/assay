@@ -4,7 +4,13 @@ import type {
   ExperimentSummary,
   HostCapabilities,
 } from "../types";
-import { isAdhocReplayDetail, isNoChangeDiff, summarizeRunBadge } from "../lib/allDiffs";
+import {
+  collectConversationVersionNumbers,
+  computeMissingVersionsForDiffs,
+  isAdhocReplayDetail,
+  isNoChangeDiff,
+  summarizeRunBadge,
+} from "../lib/allDiffs";
 import type { OriginalCollapseState } from "../lib/originalCollapse";
 import { DiffView } from "./DiffView";
 import { IconChevronDown, IconExternal } from "./Icons";
@@ -93,6 +99,7 @@ export function AllDiffsView({
   );
   const isAnyLoading = loadingExpIds.size > 0;
   const showSecondary = primaryItems.length === 0 || secondaryExpanded;
+  const conversationVersions = collectConversationVersionNumbers(experiments, detailsByExpId);
 
   const renderSection = (
     summary: ExperimentSummary,
@@ -101,6 +108,10 @@ export function AllDiffsView({
   ) => {
     const discarded = isDiscarded(summary, detail);
     const replayOnly = isAdhocReplayDetail(detail);
+    const missingVersions =
+      discarded || replayOnly
+        ? []
+        : computeMissingVersionsForDiffs(detail.diffs, conversationVersions);
     const runBadge = summarizeRunBadge(detail.runs);
     const adoptedId = detail.adopted_candidate_id ?? summary.adopted_candidate_id ?? null;
     const defaultCand =
@@ -175,6 +186,7 @@ export function AllDiffsView({
           diffs={detail.diffs}
           selectedCandidateId={selectedCand}
           adoptedCandidateId={discarded ? null : adoptedId}
+          missingVersions={missingVersions}
           onSelectCandidate={(candId) => onSelectCandForExp(summary.id, candId)}
           onAdoptCandidate={(candId) => {
             onSelectCandForExp(summary.id, null);
@@ -229,6 +241,8 @@ export function AllDiffsView({
             const label = rawPath ? rawPath.split("/").pop() || rawPath : summary.title;
             const fileUrl = active?.target_file_url ?? null;
             const activeNoChange = active ? isNoChangeDiff(active) : false;
+            const missing = computeMissingVersionsForDiffs(detail.diffs, conversationVersions);
+            const latestMissing = missing.length > 0 ? missing[missing.length - 1] : null;
             return (
               <div key={summary.id} className="as-file-jump-item">
                 <button
@@ -251,6 +265,9 @@ export function AllDiffsView({
                         <span className="as-delta-del">-{active.removed_lines}</span>
                       </span>
                     ))}
+                  {!activeNoChange && latestMissing && (
+                    <span className="as-delta-none">无 {latestMissing}</span>
+                  )}
                 </button>
                 {fileUrl && (
                   <button

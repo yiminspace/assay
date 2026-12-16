@@ -7,6 +7,11 @@ import type {
   HostCapabilities,
   InitialStatePayload,
 } from "./types";
+import {
+  collectConversationVersionNumbers,
+  computeMissingVersionsForDiffs,
+  isAdhocReplayDetail,
+} from "./lib/allDiffs";
 import { createTransport } from "./lib/transport";
 import { partitionExperimentsForTree } from "./lib/candidateTree";
 import {
@@ -42,6 +47,7 @@ export default function App() {
   const [secondaryExpanded, setSecondaryExpanded] = useState(false);
   const [loadingExpIds, setLoadingExpIds] = useState<Set<string>>(() => new Set());
   const [viewAllDiffs, setViewAllDiffs] = useState(false);
+  const [diffSelectionNonce, setDiffSelectionNonce] = useState(0);
   const [translationConfigured, setTranslationConfigured] = useState(true);
   const [originalCollapse, setOriginalCollapse] = useState<OriginalCollapseState>(
     INITIAL_ORIGINAL_COLLAPSE_STATE,
@@ -487,6 +493,7 @@ export default function App() {
     setTab(nextTab);
     setActiveExpId(expId);
     setActiveCandId(cachedCand);
+    setDiffSelectionNonce((n) => n + 1);
     setDetail(cached);
     setSwitcherOpen(false);
     syncBrowserUrl(expId, nextTab, (cached?.diffs.length ?? 0) > 1 ? cachedCand : null, "push");
@@ -618,6 +625,7 @@ export default function App() {
   const handleSelectCandidate = (candidateId: string) => {
     activeCandRef.current = candidateId;
     setActiveCandId(candidateId);
+    setDiffSelectionNonce((n) => n + 1);
     const urlCand = (detailRef.current?.diffs.length ?? 0) > 1 ? candidateId : null;
     syncBrowserUrl(activeExpRef.current, tabRef.current, urlCand, "push");
   };
@@ -1101,6 +1109,19 @@ export default function App() {
               adoptedCandidateId={
                 detail.adoption_status === "discarded" ? null : detail.adopted_candidate_id
               }
+              missingVersions={
+                conversationId &&
+                detail.adoption_status !== "discarded" &&
+                !isAdhocReplayDetail(detail)
+                  ? computeMissingVersionsForDiffs(
+                      detail.diffs,
+                      collectConversationVersionNumbers(experiments, {
+                        [detail.experiment.id]: detail,
+                      }),
+                    )
+                  : []
+              }
+              selectionResetNonce={diffSelectionNonce}
               onSelectCandidate={handleSelectCandidate}
               onAdoptCandidate={(cid) => handleAdoptCandidate(detail.experiment.id, cid)}
               reviews={detail.reviews}

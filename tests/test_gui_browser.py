@@ -1003,9 +1003,22 @@ def test_browser_single_candidate_tab_and_no_change_revert_candidate() -> None:
         exp2_sec.locator('[data-testid="cand-tab-0"]').click()
         exp2_sec.locator('[data-testid="hunk-hunk_1"]').wait_for(timeout=5000)
 
-        # exp1 has only 1 candidate, yet still renders its single candidate tab pill consistently
+        # exp1 has only v1 while sibling exp2 has v1+v2 -> renders v1 tab AND synthetic "v2 空" placeholder tab
         exp1_sec = page.locator(f'[data-testid="agg-exp-{exp1}"]')
         exp1_sec.locator('[data-testid="cand-tab-0"][aria-selected="true"]').wait_for(timeout=5000)
+        missing_v2_tab = exp1_sec.locator('[data-testid="cand-tab-missing-v2"]')
+        missing_v2_tab.wait_for(timeout=5000)
+        assert "v2" in missing_v2_tab.inner_text()
+        assert "空" in missing_v2_tab.inner_text()
+        assert "无 v2" in jump_bar
+
+        # Clicking "v2 空" shows clear empty-version state card; clicking v1 restores the diff hunks
+        missing_v2_tab.click()
+        exp1_sec.locator('[data-testid="cand-tab-missing-v2"][aria-selected="true"]').wait_for(timeout=5000)
+        exp1_sec.locator('[data-testid="diff-missing-version-state"]').wait_for(timeout=5000)
+        assert "此实验没有 v2 版本" in exp1_sec.locator('[data-testid="diff-missing-version-state"]').inner_text()
+        exp1_sec.locator('[data-testid="cand-tab-0"]').click()
+        exp1_sec.locator('[data-testid="hunk-hunk_1"]').wait_for(timeout=5000)
 
         # No horizontal overflow on narrow viewport
         overflow = page.evaluate("document.documentElement.scrollWidth - document.documentElement.clientWidth")
