@@ -1,5 +1,9 @@
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
 use assay_core::{
-    AdoptionStatus, AssayConfig, AssayError, Result, ReviewComment, ReviewIntent, new_id, now_iso,
+    AdoptionStatus, AssayConfig, AssayError, AssayPaths, Result, ReviewComment, ReviewIntent,
+    new_id, now_iso,
 };
 use assay_store::AssayStore;
 use assay_translate::{queue_experiment_hunks, translate_experiment_now};
@@ -14,11 +18,70 @@ static MCP_APP_HTML: &str = include_str!("../../../web/dist-mcp/index.html");
 pub struct McpServer {
     store: AssayStore,
     config: AssayConfig,
+    mcp_app_html_path: PathBuf,
+    mcp_app_html_exe_mtime: Option<SystemTime>,
 }
 
 impl McpServer {
     pub fn new(store: AssayStore, config: AssayConfig) -> Self {
-        Self { store, config }
+        let mcp_app_html_path = AssayPaths::resolve(None, None)
+            .data_dir
+            .join("mcp-app.html");
+        let mcp_app_html_exe_mtime = std::env::current_exe()
+            .ok()
+            .and_then(|p| std::fs::metadata(p).ok())
+            .and_then(|m| m.modified().ok());
+        Self {
+            store,
+            config,
+            mcp_app_html_path,
+            mcp_app_html_exe_mtime,
+        }
+    }
+
+    pub fn with_mcp_app_html_path(mut self, path: PathBuf) -> Self {
+        self.mcp_app_html_path = path;
+        self
+    }
+
+    pub fn with_mcp_app_html_exe_mtime(mut self, exe_mtime: Option<SystemTime>) -> Self {
+        self.mcp_app_html_exe_mtime = exe_mtime;
+        self
+    }
+
+    fn resolve_mcp_app_html(&self) -> String {
+        let env_override = std::env::var("ASSAY_MCP_APP_HTML").ok();
+        Self::resolve_mcp_app_html_from(
+            env_override.as_deref(),
+            &self.mcp_app_html_path,
+            self.mcp_app_html_exe_mtime,
+        )
+    }
+
+    fn resolve_mcp_app_html_from(
+        env_override: Option<&str>,
+        disk_path: &Path,
+        exe_mtime: Option<SystemTime>,
+    ) -> String {
+        if let Some(override_path) = env_override.map(str::trim).filter(|p| !p.is_empty())
+            && let Ok(html) = std::fs::read_to_string(override_path)
+            && !html.trim().is_empty()
+        {
+            return html;
+        }
+        if let Ok(meta) = std::fs::metadata(disk_path) {
+            let is_fresh = match (exe_mtime, meta.modified().ok()) {
+                (Some(bin_t), Some(disk_t)) => disk_t >= bin_t,
+                _ => true,
+            };
+            if is_fresh
+                && let Ok(html) = std::fs::read_to_string(disk_path)
+                && !html.trim().is_empty()
+            {
+                return html;
+            }
+        }
+        MCP_APP_HTML.to_string()
     }
 
     pub async fn run_stdio(&self) -> Result<()> {
@@ -133,10 +196,7 @@ impl McpServer {
         if uri != APP_URI {
             return Err(AssayError::NotFound(format!("unknown resource '{uri}'")));
         }
-        let html = std::env::var("ASSAY_MCP_APP_HTML")
-            .ok()
-            .and_then(|p| std::fs::read_to_string(p).ok())
-            .unwrap_or_else(|| MCP_APP_HTML.to_string());
+        let html = self.resolve_mcp_app_html();
         Ok(json!({
             "contents": [
                 {
@@ -911,5 +971,81 @@ mod tests {
             .unwrap();
         assert_eq!(alpha_exps.len(), 1);
         assert_eq!(alpha_exps[0]["id"], exp_alpha);
+    }
+
+    #[tokio::test]
+    async fn read_resource_prefers_disk_mcp_app_html_for_hot_reload() {
+        let dir = std::env::temp_dir().join(format!("assay-mcp-hot-reload-{}", new_id("t")));
+        std::fs::create_dir_all(&dir).unwrap();
+        let html_path = dir.join("mcp-app.html");
+        let past_exe = Some(SystemTime::UNIX_EPOCH);
+        let future_exe = Some(SystemTime::now() + std::time::Duration::from_secs(3600));
+
+        // Missing file -> embedded fallback
+        assert_eq!(
+            McpServer::resolve_mcp_app_html_from(None, &html_path, past_exe),
+            MCP_APP_HTML
+        );
+
+        // Fresh disk file (mtime >= exe_mtime) -> disk v1
+        std::fs::write(&html_path, "<html><body>assay-v1</body></html>").unwrap();
+        assert_eq!(
+            McpServer::resolve_mcp_app_html_from(None, &html_path, past_exe),
+            "<html><body>assay-v1</body></html>"
+        );
+
+        // Stale disk file (mtime < exe_mtime) -> safely falls back to embedded HTML
+        assert_eq!(
+            McpServer::resolve_mcp_app_html_from(None, &html_path, future_exe),
+            MCP_APP_HTML
+        );
+
+        // Explicit env override always wins even when exe_mtime is newer
+        let override_path = dir.join("override.html");
+        std::fs::write(&override_path, "<html><body>override</body></html>").unwrap();
+        assert_eq!(
+            McpServer::resolve_mcp_app_html_from(override_path.to_str(), &html_path, future_exe),
+            "<html><body>override</body></html>"
+        );
+
+        // Atomic rename to v2 -> immediately visible
+        let tmp = dir.join("mcp-app.html.new");
+        std::fs::write(&tmp, "<html><body>assay-v2</body></html>").unwrap();
+        std::fs::rename(&tmp, &html_path).unwrap();
+        assert_eq!(
+            McpServer::resolve_mcp_app_html_from(None, &html_path, past_exe),
+            "<html><body>assay-v2</body></html>"
+        );
+
+        // Whitespace-only file -> safe embedded fallback
+        std::fs::write(&html_path, "   \n").unwrap();
+        assert_eq!(
+            McpServer::resolve_mcp_app_html_from(None, &html_path, past_exe),
+            MCP_APP_HTML
+        );
+
+        // Also exercise resources/read end-to-end when ASSAY_MCP_APP_HTML is unset
+        if std::env::var_os("ASSAY_MCP_APP_HTML").is_none() {
+            let store = AssayStore::open(dir.join("assay.db")).unwrap();
+            let mcp = McpServer::new(store, AssayConfig::default())
+                .with_mcp_app_html_path(html_path.clone())
+                .with_mcp_app_html_exe_mtime(past_exe);
+            std::fs::write(&html_path, "<html><body>assay-e2e</body></html>").unwrap();
+            let resp = mcp
+                .handle_request(&json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "resources/read",
+                    "params": { "uri": APP_URI }
+                }))
+                .await
+                .unwrap();
+            assert_eq!(
+                resp["result"]["contents"][0]["text"],
+                "<html><body>assay-e2e</body></html>"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

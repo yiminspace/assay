@@ -1,4 +1,4 @@
-.PHONY: check build test test-browser install-web install
+.PHONY: check build build-mcp-ui install-mcp-ui test test-browser install-web install
 
 # Canonical verification gate across frontend, Rust workspace, and open-source/repo invariants.
 check:
@@ -22,6 +22,15 @@ test-browser:
 	cd web && npm run build:all
 	cargo build -p assay-cli
 	python3 -m pytest tests/test_gui_browser.py tests/test_gui_visual.py tests/test_mcp_app_bridge.py -q
+
+# Build only the single-file MCP App frontend bundle.
+build-mcp-ui:
+	cd web && npx tsc -b && npm run build:mcp
+
+# Atomically install the MCP App HTML for hot-reload without restarting the MCP plugin.
+install-mcp-ui: build-mcp-ui
+	mkdir -p ~/.local/share/assay
+	tmp="$$HOME/.local/share/assay/mcp-app.html.new.$$$$" && cp web/dist-mcp/index.html "$$tmp" && mv "$$tmp" "$$HOME/.local/share/assay/mcp-app.html"
 
 install-web:
 	cd web && npm install

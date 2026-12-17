@@ -58,12 +58,13 @@ pub fn resolve_source_dir(explicit: Option<&Path>) -> Result<PathBuf> {
     ))
 }
 
-pub fn run_self_update(args: &SelfUpdateArgs) -> Result<()> {
+pub fn run_self_update(args: &SelfUpdateArgs, data_dir: &Path) -> Result<()> {
     let target = args
         .target
         .as_deref()
         .map(|p| expand_tilde(&p.to_string_lossy()))
         .unwrap_or_else(default_target_bin);
+    let mcp_html_target = data_dir.join("mcp-app.html");
 
     if args.rollback {
         let prev = prev_path(&target);
@@ -74,6 +75,8 @@ pub fn run_self_update(args: &SelfUpdateArgs) -> Result<()> {
             )));
         }
         atomic_replace(&prev, &target)?;
+        // Remove any newer disk mcp-app.html so the rolled-back binary uses its matching embedded UI.
+        let _ = fs::remove_file(&mcp_html_target);
         println!(
             "{}",
             serde_json::to_string_pretty(&json!({
@@ -158,12 +161,20 @@ pub fn run_self_update(args: &SelfUpdateArgs) -> Result<()> {
         )));
     }
     atomic_replace(&built, &target)?;
+    let built_mcp_html = source.join("web/dist-mcp/index.html");
+    let installed_mcp_html = if built_mcp_html.is_file() {
+        atomic_replace_file(&built_mcp_html, &mcp_html_target)?;
+        Some(mcp_html_target.display().to_string())
+    } else {
+        None
+    };
     println!(
         "{}",
         serde_json::to_string_pretty(&json!({
             "action": "installed",
             "source": built.display().to_string(),
             "target": target.display().to_string(),
+            "mcp_app_html": installed_mcp_html,
             "git_sha": env!("ASSAY_GIT_SHA")
         }))?
     );
@@ -203,6 +214,19 @@ fn atomic_replace(src: &Path, dst: &Path) -> Result<()> {
     if dst.is_file() {
         let _ = fs::copy(dst, prev_path(dst));
     }
+    fs::rename(&tmp, dst)?;
+    Ok(())
+}
+
+fn atomic_replace_file(src: &Path, dst: &Path) -> Result<()> {
+    let parent = dst.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let file_name = dst
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("mcp-app.html");
+    let tmp = parent.join(format!(".{file_name}.tmp.{}", std::process::id()));
+    fs::copy(src, &tmp)?;
     fs::rename(&tmp, dst)?;
     Ok(())
 }
