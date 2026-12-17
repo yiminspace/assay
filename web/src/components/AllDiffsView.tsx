@@ -1,3 +1,4 @@
+import { useState } from "react";
 import type {
   DiffHunk,
   ExperimentDetail,
@@ -9,9 +10,11 @@ import {
   computeMissingVersionsForDiffs,
   isAdhocReplayDetail,
   isNoChangeDiff,
+  parseCandidateVersion,
   summarizeRunBadge,
 } from "../lib/allDiffs";
 import type { OriginalCollapseState } from "../lib/originalCollapse";
+import { experimentViewedKey, type ViewedMap } from "../lib/viewedState";
 import { DiffView } from "./DiffView";
 import { IconChevronDown, IconExternal } from "./Icons";
 
@@ -38,6 +41,11 @@ interface AllDiffsViewProps {
   onAdoptCandidate: (experimentId: string, candidateId: string) => void;
   onDiscardExperiment: (experimentId: string) => void;
   onRestoreExperiment: (experimentId: string) => void;
+  viewedMap: ViewedMap;
+  onToggleViewed: (key: string) => void;
+  onSetManyViewed: (keys: string[], viewed: boolean) => void;
+  diffLayoutMode: "merged" | "split";
+  onChangeDiffLayoutMode: (mode: "merged" | "split") => void;
   onSubmitComment: (
     experimentId: string,
     params: {
@@ -76,9 +84,18 @@ export function AllDiffsView({
   onAdoptCandidate,
   onDiscardExperiment,
   onRestoreExperiment,
+  viewedMap,
+  onToggleViewed,
+  onSetManyViewed,
+  diffLayoutMode,
+  onChangeDiffLayoutMode,
   onSubmitComment,
   onDeleteComment,
 }: AllDiffsViewProps) {
+  const [collapsedSections, setCollapsedSections] = useState<Record<string, boolean>>({});
+  const [expandedCardVersions, setExpandedCardVersions] = useState<Record<string, boolean>>({});
+  const [globalDiffBaseMode, setGlobalDiffBaseMode] = useState<"baseline" | "parent">("baseline");
+  const [globalVersionFilter, setGlobalVersionFilter] = useState<"adopted" | number>("adopted");
 
   const loadedWithDiffs: Array<{ summary: ExperimentSummary; detail: ExperimentDetail }> = [];
   for (const summary of experiments) {
@@ -101,37 +118,121 @@ export function AllDiffsView({
   const showSecondary = primaryItems.length === 0 || secondaryExpanded;
   const conversationVersions = collectConversationVersionNumbers(experiments, detailsByExpId);
 
-  const renderSection = (
-    summary: ExperimentSummary,
-    detail: ExperimentDetail,
-    isSecondary: boolean,
-  ) => {
+  const resolveExperimentDisplay = (summary: ExperimentSummary, detail: ExperimentDetail) => {
     const discarded = isDiscarded(summary, detail);
     const replayOnly = isAdhocReplayDetail(detail);
-    const missingVersions =
-      discarded || replayOnly
-        ? []
-        : computeMissingVersionsForDiffs(detail.diffs, conversationVersions);
-    const runBadge = summarizeRunBadge(detail.runs);
     const adoptedId = detail.adopted_candidate_id ?? summary.adopted_candidate_id ?? null;
     const defaultCand =
       (adoptedId && detail.diffs.some((d) => d.candidate_id === adoptedId)
         ? adoptedId
         : detail.diffs[detail.diffs.length - 1]?.candidate_id) ?? null;
     const overrideCand = selectedCandByExp[summary.id];
+    const versionMatchedCand =
+      globalVersionFilter === "adopted"
+        ? null
+        : [...detail.diffs]
+            .reverse()
+            .find(
+              (d) =>
+                d.kind !== "replay" &&
+                d.label !== "replay" &&
+                parseCandidateVersion(d.label) === globalVersionFilter,
+            )?.candidate_id ?? null;
+    const forcedMissingVersion =
+      !discarded &&
+      !replayOnly &&
+      globalVersionFilter !== "adopted" &&
+      versionMatchedCand === null
+        ? `v${globalVersionFilter}`
+        : null;
     const selectedCand =
-      overrideCand && detail.diffs.some((d) => d.candidate_id === overrideCand)
-        ? overrideCand
-        : defaultCand;
+      globalVersionFilter !== "adopted"
+        ? (versionMatchedCand ?? defaultCand)
+        : overrideCand && detail.diffs.some((d) => d.candidate_id === overrideCand)
+          ? overrideCand
+          : defaultCand;
+    const activeDiff =
+      (selectedCand && detail.diffs.find((d) => d.candidate_id === selectedCand)) ||
+      detail.diffs[detail.diffs.length - 1] ||
+      null;
+    const vKey = forcedMissingVersion
+      ? experimentViewedKey(summary.id, `missing:${forcedMissingVersion}`)
+      : experimentViewedKey(summary.id, selectedCand);
+    const isViewed = Boolean(viewedMap[vKey]);
+    const useBaseline = globalDiffBaseMode === "baseline" && Boolean(activeDiff?.baseline_diff);
+    const displayAdd = useBaseline
+      ? (activeDiff?.baseline_diff?.added_lines ?? 0)
+      : (activeDiff?.added_lines ?? 0);
+    const displayDel = useBaseline
+      ? (activeDiff?.baseline_diff?.removed_lines ?? 0)
+      : (activeDiff?.removed_lines ?? 0);
+    return {
+      discarded,
+      replayOnly,
+      adoptedId,
+      selectedCand,
+      activeDiff,
+      forcedMissingVersion,
+      vKey,
+      isViewed,
+      displayAdd,
+      displayDel,
+    };
+  };
+
+  const renderSection = (
+    summary: ExperimentSummary,
+    detail: ExperimentDetail,
+    isSecondary: boolean,
+  ) => {
+    const {
+      discarded,
+      replayOnly,
+      adoptedId,
+      selectedCand,
+      forcedMissingVersion,
+      vKey,
+      isViewed,
+    } = resolveExperimentDisplay(summary, detail);
+    const missingVersions =
+      discarded || replayOnly
+        ? []
+        : computeMissingVersionsForDiffs(detail.diffs, conversationVersions);
+    const runBadge = summarizeRunBadge(detail.runs);
+    const isCollapsed =
+      collapsedSections[vKey] !== undefined
+        ? Boolean(collapsedSections[vKey])
+        : isViewed;
+    const apiKind = detail.experiment.baseline.api_kind;
+    const modelBadge =
+      apiKind === "decisions"
+        ? `${detail.experiment.baseline.model} · /v1/decisions`
+        : detail.experiment.baseline.model;
+    const showCardVersionStrip = Boolean(expandedCardVersions[summary.id]);
+    const canToggleCardVersions = detail.diffs.length > 1;
 
     return (
       <section
         key={summary.id}
         id={`agg-exp-${summary.id}`}
-        className={`as-agg-section ${isSecondary ? "is-replay" : ""}`}
+        className={`as-agg-section ${isSecondary ? "is-replay" : ""} ${isViewed ? "is-viewed" : ""} ${isCollapsed ? "is-collapsed" : ""}`}
         data-testid={`agg-exp-${summary.id}`}
       >
         <header className="as-agg-head">
+          <button
+            type="button"
+            className={`as-agg-collapse-btn ${!isCollapsed ? "is-open" : ""}`}
+            aria-expanded={!isCollapsed}
+            aria-label={isCollapsed ? "展开实验" : "折叠实验"}
+            onClick={() =>
+              setCollapsedSections((prev) => ({
+                ...prev,
+                [vKey]: !isCollapsed,
+              }))
+            }
+          >
+            <IconChevronDown />
+          </button>
           <button
             type="button"
             className="as-agg-title-btn"
@@ -140,10 +241,31 @@ export function AllDiffsView({
             title={`聚焦查看「${summary.title}」`}
           >
             <span className="as-agg-title">{summary.title}</span>
+            <span
+              className={`as-agg-model-tag ${apiKind === "decisions" ? "is-decisions" : ""}`}
+            >
+              {modelBadge}
+            </span>
             {discarded && <span className="as-agg-replay-tag is-discarded">已放弃</span>}
             {!discarded && replayOnly && <span className="as-agg-replay-tag">临时回放</span>}
           </button>
           <div className="as-agg-head-actions">
+            {canToggleCardVersions && (
+              <button
+                type="button"
+                className={`as-tree-action-btn ${showCardVersionStrip ? "is-active" : ""}`}
+                data-testid={`agg-versions-toggle-${summary.id}`}
+                title="展开/收起此实验的历史版本标签"
+                onClick={() =>
+                  setExpandedCardVersions((prev) => ({
+                    ...prev,
+                    [summary.id]: !showCardVersionStrip,
+                  }))
+                }
+              >
+                版本 ({detail.diffs.length})
+              </button>
+            )}
             <button
               type="button"
               className={`as-agg-runs-btn is-${runBadge.tone}`}
@@ -156,6 +278,27 @@ export function AllDiffsView({
                 →
               </span>
             </button>
+            {!discarded && !replayOnly && (
+              <label
+                className={`as-viewed-pill ${isViewed ? "is-checked" : ""}`}
+                data-testid={`agg-viewed-${summary.id}`}
+                title={isViewed ? "取消已查看标记" : "标记为已查看并折叠"}
+              >
+                <input
+                  type="checkbox"
+                  checked={isViewed}
+                  onChange={() => {
+                    const next = !isViewed;
+                    onToggleViewed(vKey);
+                    setCollapsedSections((prev) => ({
+                      ...prev,
+                      [vKey]: next,
+                    }));
+                  }}
+                />
+                <span>已查看</span>
+              </label>
+            )}
             {!discarded && !replayOnly && (
               <button
                 type="button"
@@ -181,31 +324,43 @@ export function AllDiffsView({
           </div>
         </header>
 
-        <DiffView
-          experimentId={summary.id}
-          diffs={detail.diffs}
-          selectedCandidateId={selectedCand}
-          adoptedCandidateId={discarded ? null : adoptedId}
-          missingVersions={missingVersions}
-          onSelectCandidate={(candId) => onSelectCandForExp(summary.id, candId)}
-          onAdoptCandidate={(candId) => {
-            onSelectCandForExp(summary.id, null);
-            onAdoptCandidate(summary.id, candId);
-          }}
-          reviews={detail.reviews}
-          queuedReviewIds={queuedReviewIds}
-          capabilities={capabilities}
-          isWide={isWide}
-          bilingualWide={bilingualWide}
-          translationConfigured={translationConfigured}
-          originalCollapse={originalCollapse}
-          onToggleHunkOriginal={onToggleHunkOriginal}
-          onToggleBilingualWide={onToggleBilingualWide}
-          onRetryTranslation={() => onRetryTranslation(summary.id)}
-          onOpenLink={onOpenLink}
-          onSubmitComment={(params) => onSubmitComment(summary.id, params)}
-          onDeleteComment={(reviewId) => onDeleteComment(summary.id, reviewId)}
-        />
+        {!isCollapsed && (
+          <DiffView
+            experimentId={summary.id}
+            diffs={detail.diffs}
+            selectedCandidateId={selectedCand}
+            adoptedCandidateId={discarded ? null : adoptedId}
+            missingVersions={missingVersions}
+            hideCandidateTabs={!showCardVersionStrip}
+            compactAggregated
+            diffBaseModeOverride={globalDiffBaseMode}
+            diffLayoutMode={diffLayoutMode}
+            forcedMissingVersion={forcedMissingVersion}
+            onSelectCandidate={(candId) => {
+              setGlobalVersionFilter("adopted");
+              onSelectCandForExp(summary.id, candId);
+            }}
+            onAdoptCandidate={(candId) => {
+              onSelectCandForExp(summary.id, null);
+              onAdoptCandidate(summary.id, candId);
+            }}
+            reviews={detail.reviews}
+            queuedReviewIds={queuedReviewIds}
+            capabilities={capabilities}
+            isWide={isWide}
+            bilingualWide={bilingualWide}
+            translationConfigured={translationConfigured}
+            originalCollapse={originalCollapse}
+            onToggleHunkOriginal={onToggleHunkOriginal}
+            onToggleBilingualWide={onToggleBilingualWide}
+            onRetryTranslation={() => onRetryTranslation(summary.id)}
+            onOpenLink={onOpenLink}
+            viewedMap={viewedMap}
+            onToggleViewed={onToggleViewed}
+            onSubmitComment={(params) => onSubmitComment(summary.id, params)}
+            onDeleteComment={(reviewId) => onDeleteComment(summary.id, reviewId)}
+          />
+        )}
       </section>
     );
   };
@@ -225,47 +380,212 @@ export function AllDiffsView({
     ? `已放弃 / 临时回放 (${secondaryItems.length})`
     : `临时回放 (${secondaryItems.length})`;
 
+  const primaryViewedKeys = primaryItems.map(({ summary, detail }) => {
+    const { vKey } = resolveExperimentDisplay(summary, detail);
+    return {
+      expId: summary.id,
+      key: vKey,
+    };
+  });
+  const viewedCount = primaryViewedKeys.filter((it) => Boolean(viewedMap[it.key])).length;
+  const allPrimaryViewed = primaryViewedKeys.length > 0 && viewedCount === primaryViewedKeys.length;
+  const progressPct =
+    primaryViewedKeys.length > 0 ? Math.round((viewedCount / primaryViewedKeys.length) * 100) : 0;
+  const hasAnyBaselineDiff = primaryItems.some(({ detail }) =>
+    detail.diffs.some((d) => Boolean(d.baseline_diff)),
+  );
+  const hasAnyPairedHunk = primaryItems.some(({ detail }) =>
+    detail.diffs.some((d) => {
+      const hs = d.baseline_diff?.hunks ?? d.hunks;
+      return hs.some((h) => !h.is_metadata_noise && h.before.length > 0 && h.after.length > 0);
+    }),
+  );
+  const showUnifiedControls =
+    hasAnyBaselineDiff || conversationVersions.length > 1 || hasAnyPairedHunk;
+
   return (
     <div className="as-agg-list" data-testid="all-diffs-view">
+      {primaryItems.length > 0 && (
+        <div className="as-agg-toolbar-card" data-testid="agg-review-progress">
+          <div className="as-review-progress-row">
+            <div className="as-review-progress-left">
+              <span className={`as-review-progress-label ${allPrimaryViewed ? "is-done" : ""}`}>
+                {allPrimaryViewed
+                  ? `审阅完成：已查看 ${viewedCount}/${primaryItems.length} ✓`
+                  : `审阅进度：已查看 ${viewedCount}/${primaryItems.length}`}
+              </span>
+              <span className="as-review-progress-track" aria-hidden="true">
+                <span
+                  className="as-review-progress-fill"
+                  style={{ width: `${progressPct}%` }}
+                />
+              </span>
+            </div>
+            <button
+              type="button"
+              className="as-ghost-btn"
+              data-testid="agg-mark-all-viewed"
+              onClick={() => {
+                const next = !allPrimaryViewed;
+                onSetManyViewed(
+                  primaryViewedKeys.map((it) => it.key),
+                  next,
+                );
+                setCollapsedSections((prev) => {
+                  const updated = { ...prev };
+                  for (const it of primaryViewedKeys) {
+                    updated[it.key] = next;
+                  }
+                  return updated;
+                });
+              }}
+            >
+              {allPrimaryViewed ? "取消全部已查看" : "全部标为已查看"}
+            </button>
+          </div>
+          {showUnifiedControls && (
+            <div className="as-agg-unified-controls" data-testid="agg-unified-controls">
+              {hasAnyBaselineDiff && (
+                <div
+                  className="as-diff-mode-switch"
+                  role="group"
+                  aria-label="全局 Diff 对比基准"
+                  data-testid="agg-diff-mode-switch"
+                >
+                  <button
+                    type="button"
+                    className={`as-diff-mode-btn ${globalDiffBaseMode === "baseline" ? "is-active" : ""}`}
+                    data-testid="agg-diff-mode-baseline"
+                    onClick={() => setGlobalDiffBaseMode("baseline")}
+                    title="所有文件均展示相对线上基线的完整最终净改动"
+                  >
+                    相对基线（净改动）
+                  </button>
+                  <button
+                    type="button"
+                    className={`as-diff-mode-btn ${globalDiffBaseMode === "parent" ? "is-active" : ""}`}
+                    data-testid="agg-diff-mode-parent"
+                    onClick={() => setGlobalDiffBaseMode("parent")}
+                    title="有父候选的版本展示相对上一版的增量改动"
+                  >
+                    相对上一版
+                  </button>
+                </div>
+              )}
+              {hasAnyPairedHunk && (
+                <div
+                  className="as-diff-mode-switch"
+                  role="group"
+                  aria-label="Diff 展示样式"
+                  data-testid="agg-diff-layout-switch"
+                >
+                  <button
+                    type="button"
+                    className={`as-diff-mode-btn ${diffLayoutMode === "merged" ? "is-active" : ""}`}
+                    data-testid="diff-layout-merged"
+                    onClick={() => onChangeDiffLayoutMode("merged")}
+                    title="单卡合并展示词级增删高亮，自动裁剪未改上下文"
+                  >
+                    合并词级
+                  </button>
+                  <button
+                    type="button"
+                    className={`as-diff-mode-btn ${diffLayoutMode === "split" ? "is-active" : ""}`}
+                    data-testid="diff-layout-split"
+                    onClick={() => onChangeDiffLayoutMode("split")}
+                    title="经典上下红/绿双块对照展示"
+                  >
+                    上下分块
+                  </button>
+                </div>
+              )}
+              {conversationVersions.length > 1 && (
+                <div
+                  className="as-diff-mode-switch"
+                  role="tablist"
+                  aria-label="全局版本切换"
+                  data-testid="agg-version-switch"
+                >
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={globalVersionFilter === "adopted"}
+                    className={`as-diff-mode-btn ${globalVersionFilter === "adopted" ? "is-active" : ""}`}
+                    data-testid="agg-version-adopted"
+                    onClick={() => setGlobalVersionFilter("adopted")}
+                    title="各实验均显示当前待落码定稿版本"
+                  >
+                    定稿
+                  </button>
+                  {conversationVersions.map((ver) => (
+                    <button
+                      key={ver}
+                      type="button"
+                      role="tab"
+                      aria-selected={globalVersionFilter === ver}
+                      className={`as-diff-mode-btn ${globalVersionFilter === ver ? "is-active" : ""}`}
+                      data-testid={`agg-version-v${ver}`}
+                      onClick={() => setGlobalVersionFilter(ver)}
+                      title={`统一切换查看所有实验的 v${ver} 版本`}
+                    >
+                      v{ver}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
       {primaryItems.length > 1 && (
         <div className="as-file-jump-bar" data-testid="agg-file-jump-bar">
           <span className="as-file-jump-label">文件 ({primaryItems.length})</span>
           {primaryItems.map(({ summary, detail }) => {
-            const adoptedId = detail.adopted_candidate_id ?? summary.adopted_candidate_id ?? null;
-            const overrideCand = selectedCandByExp[summary.id];
-            const active =
-              (overrideCand && detail.diffs.find((d) => d.candidate_id === overrideCand)) ||
-              (adoptedId && detail.diffs.find((d) => d.candidate_id === adoptedId)) ||
-              detail.diffs[detail.diffs.length - 1];
+            const {
+              activeDiff: active,
+              forcedMissingVersion,
+              vKey,
+              isViewed,
+              displayAdd,
+              displayDel,
+            } = resolveExperimentDisplay(summary, detail);
             const rawPath = active?.target_file ?? null;
             const label = rawPath ? rawPath.split("/").pop() || rawPath : summary.title;
             const fileUrl = active?.target_file_url ?? null;
-            const activeNoChange = active ? isNoChangeDiff(active) : false;
+            const activeNoChange = active && !forcedMissingVersion ? isNoChangeDiff(active) : false;
             const missing = computeMissingVersionsForDiffs(detail.diffs, conversationVersions);
             const latestMissing = missing.length > 0 ? missing[missing.length - 1] : null;
             return (
               <div key={summary.id} className="as-file-jump-item">
                 <button
                   type="button"
-                  className={`as-file-jump-pill ${activeNoChange ? "is-no-change" : ""}`}
+                  className={`as-file-jump-pill ${activeNoChange || forcedMissingVersion ? "is-no-change" : ""} ${isViewed ? "is-viewed" : ""}`}
                   title={rawPath ?? summary.title}
-                  onClick={() =>
+                  onClick={() => {
+                    setCollapsedSections((prev) =>
+                      prev[vKey] ? { ...prev, [vKey]: false } : prev,
+                    );
                     document
                       .getElementById(`agg-exp-${summary.id}`)
-                      ?.scrollIntoView({ behavior: "smooth", block: "start" })
-                  }
+                      ?.scrollIntoView({ behavior: "smooth", block: "start" });
+                  }}
                 >
+                  {isViewed && <span className="as-viewed-check">✓</span>}
                   <span className="as-file-jump-name">{label}</span>
-                  {active &&
+                  {forcedMissingVersion ? (
+                    <span className="as-delta-none">无 {forcedMissingVersion}</span>
+                  ) : (
+                    active &&
                     (activeNoChange ? (
                       <span className="as-delta-none">无改动</span>
                     ) : (
                       <span className="as-delta">
-                        <span className="as-delta-add">+{active.added_lines}</span>
-                        <span className="as-delta-del">-{active.removed_lines}</span>
+                        <span className="as-delta-add">+{displayAdd}</span>
+                        <span className="as-delta-del">-{displayDel}</span>
                       </span>
-                    ))}
-                  {!activeNoChange && latestMissing && (
+                    ))
+                  )}
+                  {!forcedMissingVersion && !activeNoChange && latestMissing && (
                     <span className="as-delta-none">无 {latestMissing}</span>
                   )}
                 </button>

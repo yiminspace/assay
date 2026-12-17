@@ -14,8 +14,8 @@ pub use canonical::{
 };
 pub use config::{AssayConfig, SourceProviderConfig, TargetProviderConfig, TranslateConfig};
 pub use diff::{
-    build_candidate_diff_view, build_candidate_diff_view_against, compute_hunk_hash,
-    compute_prompt_hunks,
+    build_baseline_diff_snapshot, build_candidate_diff_view, build_candidate_diff_view_against,
+    compute_hunk_hash, compute_prompt_hunks,
 };
 pub use error::{AssayError, Result};
 pub use models::*;

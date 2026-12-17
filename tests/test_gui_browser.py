@@ -412,22 +412,22 @@ def test_browser_diff_translation_runs_and_inline_comment() -> None:
 
         # Global one-click collapse/expand all original English drawers across all hunks
         toggle_all = page.locator('[data-testid="toggle-all-orig"]')
-        assert toggle_all.inner_text() == "收起全部原文"
+        assert toggle_all.inner_text() == "收起原文"
         toggle_all.click()
-        assert toggle_all.inner_text() == "展开全部原文"
+        assert toggle_all.inner_text() == "展开原文"
         assert page.locator('[data-testid^="orig-drawer-"]').count() == 0
         # Re-expanding one hunk switches global button back to collapse-all; clicking collapses it too
         page.click('[data-testid="toggle-orig-hunk_1"]')
         page.wait_for_selector('[data-testid="orig-drawer-hunk_1"]')
-        assert toggle_all.inner_text() == "收起全部原文"
+        assert toggle_all.inner_text() == "收起原文"
         toggle_all.click()
         assert page.locator('[data-testid^="orig-drawer-"]').count() == 0
-        assert toggle_all.inner_text() == "展开全部原文"
+        assert toggle_all.inner_text() == "展开原文"
         # Expanding all restores every original drawer
         toggle_all.click()
         page.wait_for_selector('[data-testid="orig-drawer-hunk_1"]')
         page.wait_for_selector('[data-testid="orig-drawer-hunk_3"]')
-        assert toggle_all.inner_text() == "收起全部原文"
+        assert toggle_all.inner_text() == "收起原文"
 
         # Verify narrow multi-experiment switcher opens cleanly scoped to this chat
         page.click('[data-testid="exp-switcher-btn"]')
@@ -695,9 +695,15 @@ def test_browser_parent_candidate_shows_incremental_diff_and_base_badge() -> Non
         page.goto(f"{base_url}/?experiment={exp1}&candidate={cand_child}", wait_until="domcontentloaded")
         page.wait_for_selector('[data-testid="diff-base-badge"]')
         assert "基于 v1 · prerequisite guard" in page.locator('[data-testid="diff-base-badge"]').inner_text()
-        # Only 1 incremental hunk (the child-only line), NOT cand1's 4 hunks!
+        # Defaults to net diff vs baseline (all 5 hunks: cand1's 4 + child's 1)
+        assert page.locator('[data-testid^="hunk-hunk_"]').count() == 5
+        # Clicking the parent badge switches to the 1 incremental child-only hunk
+        page.click('[data-testid="diff-base-badge"]')
         assert page.locator('[data-testid^="hunk-hunk_"]').count() == 1
         assert "Extra child-only rule." in page.locator('[data-testid="hunk-hunk_1"]').inner_text()
+        # Switching back to baseline mode restores all 5 net hunks
+        page.click('[data-testid="diff-mode-baseline"]')
+        assert page.locator('[data-testid^="hunk-hunk_"]').count() == 5
         browser.close()
 
 
@@ -743,10 +749,10 @@ def test_browser_aggregated_conversation_diffs_and_run_jump() -> None:
         assert page.locator('[data-testid^="orig-drawer-"]').count() > 0
         toggle_all.click()
         assert page.locator('[data-testid^="orig-drawer-"]').count() == 0
-        assert toggle_all.inner_text() == "展开全部原文"
+        assert toggle_all.inner_text() == "展开原文"
         toggle_all.click()
         assert page.locator('[data-testid^="orig-drawer-"]').count() > 0
-        assert toggle_all.inner_text() == "收起全部原文"
+        assert toggle_all.inner_text() == "收起原文"
 
         # Ad-hoc replay experiment is tucked into collapsible group until expanded
         toggle = page.locator('[data-testid="agg-replays-toggle"]')
@@ -755,10 +761,24 @@ def test_browser_aggregated_conversation_diffs_and_run_jump() -> None:
         toggle.click()
         page.wait_for_selector(f'[data-testid="agg-exp-{exp2}"]')
 
+        # Review progress & Viewed checkbox marks experiment reviewed and collapses its diff
+        progress = page.locator('[data-testid="agg-review-progress"]')
+        progress.wait_for()
+        assert "0/1" in progress.inner_text()
+        viewed_toggle = page.locator(f'[data-testid="agg-viewed-{exp1}"] input[type="checkbox"]')
+        viewed_toggle.click()
+        assert "1/1" in progress.inner_text()
+        assert page.locator(f'[data-testid="agg-exp-{exp1}"] [data-testid^="hunk-"]').count() == 0
+        # Uncheck restores the diff body cleanly
+        viewed_toggle.click()
+        assert "0/1" in progress.inner_text()
+        assert page.locator(f'[data-testid="agg-exp-{exp1}"] [data-testid^="hunk-"]').count() > 0
+
         # Clicking the per-experiment run summary pill jumps directly to that experiment's Runs view
         page.click(f'[data-testid="agg-runs-jump-{exp1}"]')
         page.wait_for_selector('[data-testid="tab-runs"][aria-selected="true"]')
         page.wait_for_selector('[data-testid="run-detail-view"]')
+        page.wait_for_selector('[data-testid="runs-exp-switcher"]')
         assert f"experiment={exp1}" in page.url
 
         # Browser Back restores the aggregated all-diffs view cleanly
@@ -988,37 +1008,38 @@ def test_browser_single_candidate_tab_and_no_change_revert_candidate() -> None:
         assert "billing.md" in jump_bar
         assert "无改动" in jump_bar
 
-        # exp2 defaults to v2 (no-change), showing both v1 and v2 tabs, 无需落码 badge, rationale, and no-change card
+        # Unified top version switcher replaces per-card candidate strips in AllDiffsView
+        page.locator('[data-testid="agg-version-switch"]').wait_for(timeout=5000)
+        page.locator('[data-testid="agg-version-adopted"][aria-selected="true"]').wait_for(timeout=5000)
+
+        # exp2 defaults to adopted v2 (no-change), showing 无需落码 badge, rationale, and no-change card
         exp2_sec = page.locator(f'[data-testid="agg-exp-{exp2}"]')
-        exp2_sec.locator('[data-testid="cand-tab-0"]').wait_for(timeout=5000)
-        exp2_sec.locator('[data-testid="cand-tab-1"][aria-selected="true"]').wait_for(timeout=5000)
-        assert "无改动" in exp2_sec.locator('[data-testid="cand-tab-1"]').inner_text()
         exp2_sec.locator('[data-testid="diff-nochange-badge"]').wait_for(timeout=5000)
         assert "无需落码" in exp2_sec.locator('[data-testid="diff-nochange-badge"]').inner_text()
         exp2_sec.locator('[data-testid="diff-no-change-state"]').wait_for(timeout=5000)
         assert "保持原样" in exp2_sec.locator('[data-testid="diff-no-change-state"]').inner_text()
         assert "按审阅意见撤回此处修改" in exp2_sec.locator('[data-testid="candidate-rationale"]').inner_text()
 
-        # Clicking v1 tab lets the reviewer inspect the historical diff
-        exp2_sec.locator('[data-testid="cand-tab-0"]').click()
+        # Clicking unified v1 tab switches all experiments to v1 (revealing exp2's historical diff)
+        page.locator('[data-testid="agg-version-v1"]').click()
         exp2_sec.locator('[data-testid="hunk-hunk_1"]').wait_for(timeout=5000)
 
-        # exp1 has only v1 while sibling exp2 has v1+v2 -> renders v1 tab AND synthetic "v2 空" placeholder tab
+        # Clicking unified v2 tab shows exp1's missing-v2 state card cleanly without per-card empty tabs
         exp1_sec = page.locator(f'[data-testid="agg-exp-{exp1}"]')
-        exp1_sec.locator('[data-testid="cand-tab-0"][aria-selected="true"]').wait_for(timeout=5000)
-        missing_v2_tab = exp1_sec.locator('[data-testid="cand-tab-missing-v2"]')
-        missing_v2_tab.wait_for(timeout=5000)
-        assert "v2" in missing_v2_tab.inner_text()
-        assert "空" in missing_v2_tab.inner_text()
         assert "无 v2" in jump_bar
-
-        # Clicking "v2 空" shows clear empty-version state card; clicking v1 restores the diff hunks
-        missing_v2_tab.click()
-        exp1_sec.locator('[data-testid="cand-tab-missing-v2"][aria-selected="true"]').wait_for(timeout=5000)
+        page.locator('[data-testid="agg-version-v2"]').click()
         exp1_sec.locator('[data-testid="diff-missing-version-state"]').wait_for(timeout=5000)
         assert "此实验没有 v2 版本" in exp1_sec.locator('[data-testid="diff-missing-version-state"]').inner_text()
-        exp1_sec.locator('[data-testid="cand-tab-0"]').click()
+
+        # Returning to 定稿 restores exp1's adopted v1 diff hunks cleanly
+        page.locator('[data-testid="agg-version-adopted"]').click()
         exp1_sec.locator('[data-testid="hunk-hunk_1"]').wait_for(timeout=5000)
+
+        # Optional per-card 版本 (N) toggle still exposes individual card candidate tabs on demand
+        page.locator(f'[data-testid="agg-versions-toggle-{exp2}"]').click()
+        exp2_sec.locator('[data-testid="cand-tab-0"]').wait_for(timeout=5000)
+        exp2_sec.locator('[data-testid="cand-tab-1"][aria-selected="true"]').wait_for(timeout=5000)
+        assert "无改动" in exp2_sec.locator('[data-testid="cand-tab-1"]').inner_text()
 
         # No horizontal overflow on narrow viewport
         overflow = page.evaluate("document.documentElement.scrollWidth - document.documentElement.clientWidth")

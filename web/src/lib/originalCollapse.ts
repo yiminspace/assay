@@ -77,9 +77,10 @@ export function collectDiffTranslatedHunkKeys(
 ): string[] {
   const activeDiff = resolveActiveDiff(diffs, selectedCandidateId);
   if (!activeDiff) return [];
+  const sourceHunks = activeDiff.baseline_diff?.hunks ?? activeDiff.hunks;
   const keys: string[] = [];
-  for (const hunk of activeDiff.hunks) {
-    if (hunk.translation_status === "ready") {
+  for (const hunk of sourceHunks) {
+    if (hunk.translation_status === "ready" && !hunk.is_metadata_noise) {
       keys.push(originalCollapseKey(experimentId, activeDiff.candidate_id, hunk.hunk_id));
     }
   }

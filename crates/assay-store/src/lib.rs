@@ -7,8 +7,9 @@ use assay_core::{
     AdoptionStatus, AssayError, AssertionOutcome, Candidate, CandidateDiffView, CandidateKind,
     CandidatePatch, CandidateTreeNode, CanonicalRequest, Experiment, ExperimentDetail,
     ExperimentSummary, ResponseSummary, Result, ReviewComment, ReviewIntent, RunDetail, RunRecord,
-    Scenario, TranslationEntry, TranslationStatus, build_candidate_diff_view_against,
-    extract_run_messages, now_iso, resolve_candidate_base_request,
+    Scenario, TranslationEntry, TranslationStatus, build_baseline_diff_snapshot,
+    build_candidate_diff_view_against, extract_run_messages, now_iso,
+    resolve_candidate_base_request,
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde_json::Value;
@@ -1029,15 +1030,62 @@ impl AssayStore {
             }
         }
 
-        // Collect all hunk hashes across candidates in one pass
+        // Collect all hunk hashes across candidates in one pass (including net baseline diffs for child candidates)
         let empty = HashMap::new();
         let mut hashes = Vec::new();
+        let collect_ancestors = |cand: &Candidate| -> Vec<&Candidate> {
+            let mut chain = Vec::new();
+            let mut cur = cand
+                .parent_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let mut seen = std::collections::HashSet::new();
+            seen.insert(cand.id.as_str());
+            while let Some(pref) = cur {
+                let Some(parent) = candidates
+                    .iter()
+                    .find(|c| c.id == pref)
+                    .or_else(|| candidates.iter().find(|c| c.label == pref))
+                else {
+                    break;
+                };
+                if !seen.insert(parent.id.as_str()) {
+                    break;
+                }
+                chain.push(parent);
+                cur = parent
+                    .parent_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+            }
+            chain.reverse();
+            chain
+        };
         for (cand, base_res) in candidates.iter().zip(resolved_bases.iter()) {
             if let Ok((base_req, base_label)) = base_res {
                 let preview =
                     build_candidate_diff_view_against(base_req, cand, &empty, base_label.clone());
                 for h in preview.hunks {
-                    hashes.push(h.content_hash);
+                    if !h.is_metadata_noise {
+                        hashes.push(h.content_hash);
+                    }
+                }
+                if base_label.is_some() {
+                    let ancestors = collect_ancestors(cand);
+                    let base_preview = build_baseline_diff_snapshot(
+                        &experiment.baseline,
+                        base_req,
+                        &ancestors,
+                        cand,
+                        &empty,
+                    );
+                    for h in base_preview.hunks {
+                        if !h.is_metadata_noise {
+                            hashes.push(h.content_hash);
+                        }
+                    }
                 }
             }
         }
@@ -1047,7 +1095,23 @@ impl AssayStore {
             .zip(resolved_bases)
             .map(|(c, base_res)| match base_res {
                 Ok((base_req, base_label)) => {
-                    build_candidate_diff_view_against(&base_req, c, &translations, base_label)
+                    let mut view = build_candidate_diff_view_against(
+                        &base_req,
+                        c,
+                        &translations,
+                        base_label.clone(),
+                    );
+                    if base_label.is_some() {
+                        let ancestors = collect_ancestors(c);
+                        view.baseline_diff = Some(build_baseline_diff_snapshot(
+                            &experiment.baseline,
+                            &base_req,
+                            &ancestors,
+                            c,
+                            &translations,
+                        ));
+                    }
+                    view
                 }
                 Err(missing_msg) => CandidateDiffView {
                     candidate_id: c.id.clone(),
@@ -1069,6 +1133,7 @@ impl AssayStore {
                     pending_translations: 0,
                     failed_translations: 0,
                     hunks: Vec::new(),
+                    baseline_diff: None,
                     other_changes: vec![format!("父候选不可用（{missing_msg}）")],
                 },
             })

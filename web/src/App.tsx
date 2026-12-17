@@ -23,6 +23,7 @@ import {
   toggleSingleOriginal,
   type OriginalCollapseState,
 } from "./lib/originalCollapse";
+import { loadViewedMap, saveViewedMap, type ViewedMap } from "./lib/viewedState";
 import { AllDiffsView } from "./components/AllDiffsView";
 import { DiffView } from "./components/DiffView";
 import { ExperimentTreeMenu } from "./components/ExperimentTreeMenu";
@@ -52,6 +53,23 @@ export default function App() {
   const [originalCollapse, setOriginalCollapse] = useState<OriginalCollapseState>(
     INITIAL_ORIGINAL_COLLAPSE_STATE,
   );
+  const [viewedMap, setViewedMap] = useState<ViewedMap>(() => loadViewedMap());
+  const [diffLayoutMode, setDiffLayoutMode] = useState<"merged" | "split">(() => {
+    if (typeof window === "undefined") return "merged";
+    try {
+      return window.localStorage.getItem("as_diff_mode") === "split" ? "split" : "merged";
+    } catch {
+      return "merged";
+    }
+  });
+  const handleChangeDiffLayoutMode = useCallback((next: "merged" | "split") => {
+    setDiffLayoutMode(next);
+    try {
+      window.localStorage.setItem("as_diff_mode", next);
+    } catch {
+      // Ignore restricted storage in sandboxed frames
+    }
+  }, []);
   const [tab, setTab] = useState<"diff" | "runs">("diff");
   const [loading, setLoading] = useState(true);
   const [toast, setToast] = useState<string | null>(null);
@@ -379,16 +397,44 @@ export default function App() {
     );
   }, [tab, viewAllDiffs, experiments, transport]);
 
+  const handleToggleViewed = useCallback((key: string) => {
+    setViewedMap((prev) => {
+      const next: ViewedMap = { ...prev };
+      if (next[key]) {
+        delete next[key];
+      } else {
+        next[key] = true;
+      }
+      saveViewedMap(next);
+      return next;
+    });
+  }, []);
+
+  const handleSetManyViewed = useCallback((keys: string[], viewed: boolean) => {
+    setViewedMap((prev) => {
+      const next: ViewedMap = { ...prev };
+      for (const k of keys) {
+        if (viewed) {
+          next[k] = true;
+        } else {
+          delete next[k];
+        }
+      }
+      saveViewedMap(next);
+      return next;
+    });
+  }, []);
+
   const pendingTranslationExpIds = useMemo(() => {
     if (!translationConfigured) return [];
+    const hasPending = (d: ExperimentDetail["diffs"][number]) =>
+      d.pending_translations > 0 || (d.baseline_diff?.pending_translations ?? 0) > 0;
     if (tab === "diff" && viewAllDiffs && experiments.length > 1) {
       return experiments
-        .filter((exp) =>
-          detailsByExpId[exp.id]?.diffs.some((d) => d.pending_translations > 0),
-        )
+        .filter((exp) => detailsByExpId[exp.id]?.diffs.some(hasPending))
         .map((exp) => exp.id);
     }
-    if (activeExpId && detail?.diffs.some((d) => d.pending_translations > 0)) {
+    if (activeExpId && detail?.diffs.some(hasPending)) {
       return [activeExpId];
     }
     return [];
@@ -979,7 +1025,13 @@ export default function App() {
               onClick={handleToggleAllOriginals}
               title={allOriginalsCollapsed ? "一键展开全部英文原文" : "一键收起全部英文原文"}
             >
-              {allOriginalsCollapsed ? "展开全部原文" : "收起全部原文"}
+              {isWide
+                ? allOriginalsCollapsed
+                  ? "展开全部原文"
+                  : "收起全部原文"
+                : allOriginalsCollapsed
+                  ? "展开原文"
+                  : "收起原文"}
             </button>
           )}
           <div className="as-tab-switch" role="tablist" aria-label="View mode">
@@ -1091,6 +1143,11 @@ export default function App() {
               onAdoptCandidate={handleAdoptCandidate}
               onDiscardExperiment={handleDiscardExperiment}
               onRestoreExperiment={handleRestoreExperiment}
+              viewedMap={viewedMap}
+              onToggleViewed={handleToggleViewed}
+              onSetManyViewed={handleSetManyViewed}
+              diffLayoutMode={diffLayoutMode}
+              onChangeDiffLayoutMode={handleChangeDiffLayoutMode}
               onSubmitComment={handleSubmitCommentFor}
               onDeleteComment={handleDeleteCommentFor}
             />
@@ -1135,18 +1192,57 @@ export default function App() {
               onToggleBilingualWide={() => setBilingualWide((v) => !v)}
               onRetryTranslation={() => void handleRetryTranslation()}
               onOpenLink={(url) => void transport.openLink(url)}
+              viewedMap={viewedMap}
+              onToggleViewed={handleToggleViewed}
+              diffLayoutMode={diffLayoutMode}
+              onChangeDiffLayoutMode={handleChangeDiffLayoutMode}
               onSubmitComment={handleSubmitComment}
               onDeleteComment={handleDeleteComment}
             />
           ) : (
-            <RunsView
-              key={detail.experiment.id}
-              runs={detail.runs}
-              isWide={isWide}
-              onLoadRunDetail={(runId) => transport.getRunDetail(runId)}
-              onOpenLink={(url) => void transport.openLink(url)}
-              onNotify={showToast}
-            />
+            <div className="as-runs-host">
+              {(() => {
+                const activeExps = experiments.filter((e) => e.adoption_status !== "discarded");
+                if (activeExps.length <= 1) return null;
+                return (
+                  <div
+                    className="as-runs-exp-strip"
+                    role="tablist"
+                    aria-label="切换本对话实验运行记录"
+                    data-testid="runs-exp-switcher"
+                  >
+                    {activeExps.map((exp) => {
+                      const isCur = exp.id === detail.experiment.id;
+                      return (
+                        <button
+                          key={exp.id}
+                          type="button"
+                          role="tab"
+                          aria-selected={isCur}
+                          className={`as-runs-exp-pill ${isCur ? "is-active" : ""}`}
+                          data-testid={`runs-exp-pill-${exp.id}`}
+                          onClick={() => {
+                            if (!isCur) void handleSelectExperiment(exp.id, "runs");
+                          }}
+                          title={exp.title}
+                        >
+                          <span className="as-runs-exp-title">{exp.title}</span>
+                          <span className="as-runs-exp-count">{exp.run_count}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                );
+              })()}
+              <RunsView
+                key={detail.experiment.id}
+                runs={detail.runs}
+                isWide={isWide}
+                onLoadRunDetail={(runId) => transport.getRunDetail(runId)}
+                onOpenLink={(url) => void transport.openLink(url)}
+                onNotify={showToast}
+              />
+            </div>
           )}
         </main>
       </div>

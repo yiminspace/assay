@@ -781,7 +781,14 @@ pub fn queue_experiment_hunks(
     let mut queued = 0usize;
     let now = now_iso();
     for diff in &detail.diffs {
-        for hunk in &diff.hunks {
+        let all_hunks = diff
+            .hunks
+            .iter()
+            .chain(diff.baseline_diff.iter().flat_map(|bd| bd.hunks.iter()));
+        for hunk in all_hunks {
+            if hunk.is_metadata_noise {
+                continue;
+            }
             let needs = match hunk.translation_status {
                 TranslationStatus::Ready => false,
                 TranslationStatus::Pending => true,
@@ -846,7 +853,14 @@ pub async fn translate_experiment_now(
     let detail = store.get_experiment_detail(experiment_id)?;
     let mut unique: HashMap<String, RowInput> = HashMap::new();
     for diff in &detail.diffs {
-        for hunk in &diff.hunks {
+        let all_hunks = diff
+            .hunks
+            .iter()
+            .chain(diff.baseline_diff.iter().flat_map(|bd| bd.hunks.iter()));
+        for hunk in all_hunks {
+            if hunk.is_metadata_noise {
+                continue;
+            }
             let needs = match hunk.translation_status {
                 TranslationStatus::Ready => false,
                 TranslationStatus::Pending => true,

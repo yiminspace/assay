@@ -64,6 +64,15 @@ export interface DiffHunk {
   note?: string | null;
   file_path?: string | null;
   file_url?: string | null;
+  is_metadata_noise?: boolean;
+}
+
+export interface BaselineDiffView {
+  added_lines: number;
+  removed_lines: number;
+  pending_translations: number;
+  failed_translations: number;
+  hunks: DiffHunk[];
 }
 
 export type CandidateKind = "change" | "replay";
@@ -84,7 +93,22 @@ export interface CandidateDiffView {
   pending_translations: number;
   failed_translations: number;
   hunks: DiffHunk[];
+  baseline_diff?: BaselineDiffView | null;
   other_changes: string[];
+}
+
+export interface DecisionProbability {
+  value: string;
+  probability: number;
+}
+
+export interface DecisionAnswerSummary {
+  name: string;
+  kind: string;
+  choice?: string | null;
+  probability?: number | null;
+  confidence?: number | null;
+  probabilities?: DecisionProbability[];
 }
 
 export interface ToolCallSummary {
@@ -102,6 +126,7 @@ export interface UsageSummary {
 export interface ResponseSummary {
   text: string;
   tool_calls: ToolCallSummary[];
+  decisions?: DecisionAnswerSummary[];
   usage: UsageSummary;
   finish_reason?: string | null;
   response_id?: string | null;
@@ -173,7 +198,7 @@ export interface ExperimentDetail {
     conversation_id?: string | null;
     labels: Record<string, string>;
     baseline: {
-      api_kind: "responses" | "chat";
+      api_kind: "responses" | "chat" | "decisions";
       model: string;
       source_ref?: string | null;
     };
