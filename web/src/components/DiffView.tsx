@@ -338,7 +338,7 @@ export function DiffView({
           <header className="as-hunk-head">
             <div className="as-hunk-head-left">
               <span className="as-hunk-loc">
-                {activeDiff.hunks.length > 1 ? `#${hunkIdx + 1} · ` : ""}
+                {effectiveHunks.length > 1 ? `#${hunkIdx + 1} · ` : ""}
                 {locText}
               </span>
               {!isToolHunk && hunk.section_label && (

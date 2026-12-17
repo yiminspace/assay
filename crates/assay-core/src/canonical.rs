@@ -619,8 +619,15 @@ fn replace_first_user_text(req: &mut CanonicalRequest, text: &str) {
         return;
     }
     let key = match req.api_kind {
-        ApiKind::Responses | ApiKind::Decisions => "input",
+        ApiKind::Responses => "input",
         ApiKind::Chat => "messages",
+        ApiKind::Decisions => {
+            if req.body.get("input").is_some_and(Value::is_array) {
+                "input"
+            } else {
+                "messages"
+            }
+        }
     };
     let Some(items) = req.body.get_mut(key).and_then(Value::as_array_mut) else {
         return;
@@ -942,14 +949,14 @@ pub fn extract_response_summary(resp: &Value, kind: ApiKind) -> ResponseSummary 
                         .unwrap_or("choice")
                         .to_string();
                     let choice = item
-                        .get("value")
-                        .or_else(|| item.get("choice"))
+                        .get("choice")
                         .and_then(Value::as_str)
+                        .or_else(|| item.get("value").and_then(Value::as_str))
                         .map(ToString::to_string);
                     let probability = item
-                        .get("value")
-                        .or_else(|| item.get("probability"))
-                        .and_then(Value::as_f64);
+                        .get("probability")
+                        .and_then(Value::as_f64)
+                        .or_else(|| item.get("value").and_then(Value::as_f64));
                     let confidence = item.get("confidence").and_then(Value::as_f64);
                     lines.push(format_decision_line(
                         name,
@@ -1052,6 +1059,14 @@ pub fn extract_run_messages(
             if let Some(arr) = request.get("input").and_then(Value::as_array) {
                 for entry in arr {
                     push_responses_item(&mut items, entry, false);
+                }
+            } else if let Some(arr) = request.get("messages").and_then(Value::as_array) {
+                for entry in arr {
+                    let role = entry.get("role").and_then(Value::as_str).unwrap_or("user");
+                    if matches!(role, "system" | "developer") {
+                        continue;
+                    }
+                    push_chat_message(&mut items, entry, false);
                 }
             } else if let Some(state) = request.get("state").and_then(Value::as_str)
                 && !state.trim().is_empty()
@@ -1676,5 +1691,47 @@ mod tests {
                 .any(|m| m.role == "decision_question" && !m.is_output)
         );
         assert!(msgs.iter().any(|m| m.role == "decision" && m.is_output));
+
+        // Map-format answers carrying both string value and numeric probability must preserve both
+        let map_resp = json!({
+            "answers": {
+                "policy_allow": {
+                    "kind": "choice",
+                    "value": "allow",
+                    "probability": 0.78,
+                    "confidence": 0.56
+                }
+            }
+        });
+        let map_summary = extract_response_summary(&map_resp, ApiKind::Decisions);
+        assert_eq!(map_summary.decisions.len(), 1);
+        assert_eq!(map_summary.decisions[0].choice.as_deref(), Some("allow"));
+        assert_eq!(map_summary.decisions[0].probability, Some(0.78));
+
+        // Messages-based Decisions request supports input_text replacement and message timeline extraction
+        let msg_dec = normalize_source_json(
+            &json!({
+                "model": "decision-v1",
+                "messages": [{"role": "user", "content": "old state"}],
+                "questions": [{"type": "choice", "name": "ok", "instructions": "Check."}]
+            }),
+            None,
+        )
+        .unwrap();
+        let patched_msg_dec = apply_candidate_patch(
+            &msg_dec,
+            &CandidatePatch {
+                input_text: Some("new state".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(patched_msg_dec.body["messages"][0]["content"], "new state");
+        let dec_msgs = extract_run_messages(&patched_msg_dec.body, &map_resp, ApiKind::Decisions);
+        assert!(
+            dec_msgs
+                .iter()
+                .any(|m| m.role == "user" && m.content.contains("new state"))
+        );
     }
 }

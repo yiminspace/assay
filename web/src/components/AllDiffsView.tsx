@@ -118,18 +118,9 @@ export function AllDiffsView({
   const showSecondary = primaryItems.length === 0 || secondaryExpanded;
   const conversationVersions = collectConversationVersionNumbers(experiments, detailsByExpId);
 
-  const renderSection = (
-    summary: ExperimentSummary,
-    detail: ExperimentDetail,
-    isSecondary: boolean,
-  ) => {
+  const resolveExperimentDisplay = (summary: ExperimentSummary, detail: ExperimentDetail) => {
     const discarded = isDiscarded(summary, detail);
     const replayOnly = isAdhocReplayDetail(detail);
-    const missingVersions =
-      discarded || replayOnly
-        ? []
-        : computeMissingVersionsForDiffs(detail.diffs, conversationVersions);
-    const runBadge = summarizeRunBadge(detail.runs);
     const adoptedId = detail.adopted_candidate_id ?? summary.adopted_candidate_id ?? null;
     const defaultCand =
       (adoptedId && detail.diffs.some((d) => d.candidate_id === adoptedId)
@@ -160,11 +151,57 @@ export function AllDiffsView({
         : overrideCand && detail.diffs.some((d) => d.candidate_id === overrideCand)
           ? overrideCand
           : defaultCand;
-    const vKey = experimentViewedKey(summary.id, selectedCand);
+    const activeDiff =
+      (selectedCand && detail.diffs.find((d) => d.candidate_id === selectedCand)) ||
+      detail.diffs[detail.diffs.length - 1] ||
+      null;
+    const vKey = forcedMissingVersion
+      ? experimentViewedKey(summary.id, `missing:${forcedMissingVersion}`)
+      : experimentViewedKey(summary.id, selectedCand);
     const isViewed = Boolean(viewedMap[vKey]);
+    const useBaseline = globalDiffBaseMode === "baseline" && Boolean(activeDiff?.baseline_diff);
+    const displayAdd = useBaseline
+      ? (activeDiff?.baseline_diff?.added_lines ?? 0)
+      : (activeDiff?.added_lines ?? 0);
+    const displayDel = useBaseline
+      ? (activeDiff?.baseline_diff?.removed_lines ?? 0)
+      : (activeDiff?.removed_lines ?? 0);
+    return {
+      discarded,
+      replayOnly,
+      adoptedId,
+      selectedCand,
+      activeDiff,
+      forcedMissingVersion,
+      vKey,
+      isViewed,
+      displayAdd,
+      displayDel,
+    };
+  };
+
+  const renderSection = (
+    summary: ExperimentSummary,
+    detail: ExperimentDetail,
+    isSecondary: boolean,
+  ) => {
+    const {
+      discarded,
+      replayOnly,
+      adoptedId,
+      selectedCand,
+      forcedMissingVersion,
+      vKey,
+      isViewed,
+    } = resolveExperimentDisplay(summary, detail);
+    const missingVersions =
+      discarded || replayOnly
+        ? []
+        : computeMissingVersionsForDiffs(detail.diffs, conversationVersions);
+    const runBadge = summarizeRunBadge(detail.runs);
     const isCollapsed =
-      collapsedSections[summary.id] !== undefined
-        ? Boolean(collapsedSections[summary.id])
+      collapsedSections[vKey] !== undefined
+        ? Boolean(collapsedSections[vKey])
         : isViewed;
     const apiKind = detail.experiment.baseline.api_kind;
     const modelBadge =
@@ -190,7 +227,7 @@ export function AllDiffsView({
             onClick={() =>
               setCollapsedSections((prev) => ({
                 ...prev,
-                [summary.id]: !isCollapsed,
+                [vKey]: !isCollapsed,
               }))
             }
           >
@@ -255,7 +292,7 @@ export function AllDiffsView({
                     onToggleViewed(vKey);
                     setCollapsedSections((prev) => ({
                       ...prev,
-                      [summary.id]: next,
+                      [vKey]: next,
                     }));
                   }}
                 />
@@ -344,17 +381,10 @@ export function AllDiffsView({
     : `临时回放 (${secondaryItems.length})`;
 
   const primaryViewedKeys = primaryItems.map(({ summary, detail }) => {
-    const adoptedId = detail.adopted_candidate_id ?? summary.adopted_candidate_id ?? null;
-    const overrideCand = selectedCandByExp[summary.id];
-    const selectedCand =
-      (overrideCand && detail.diffs.some((d) => d.candidate_id === overrideCand)
-        ? overrideCand
-        : adoptedId && detail.diffs.some((d) => d.candidate_id === adoptedId)
-          ? adoptedId
-          : detail.diffs[detail.diffs.length - 1]?.candidate_id) ?? null;
+    const { vKey } = resolveExperimentDisplay(summary, detail);
     return {
       expId: summary.id,
-      key: experimentViewedKey(summary.id, selectedCand),
+      key: vKey,
     };
   });
   const viewedCount = primaryViewedKeys.filter((it) => Boolean(viewedMap[it.key])).length;
@@ -404,7 +434,7 @@ export function AllDiffsView({
                 setCollapsedSections((prev) => {
                   const updated = { ...prev };
                   for (const it of primaryViewedKeys) {
-                    updated[it.expId] = next;
+                    updated[it.key] = next;
                   }
                   return updated;
                 });
@@ -511,31 +541,29 @@ export function AllDiffsView({
         <div className="as-file-jump-bar" data-testid="agg-file-jump-bar">
           <span className="as-file-jump-label">文件 ({primaryItems.length})</span>
           {primaryItems.map(({ summary, detail }) => {
-            const adoptedId = detail.adopted_candidate_id ?? summary.adopted_candidate_id ?? null;
-            const overrideCand = selectedCandByExp[summary.id];
-            const active =
-              (overrideCand && detail.diffs.find((d) => d.candidate_id === overrideCand)) ||
-              (adoptedId && detail.diffs.find((d) => d.candidate_id === adoptedId)) ||
-              detail.diffs[detail.diffs.length - 1];
+            const {
+              activeDiff: active,
+              forcedMissingVersion,
+              vKey,
+              isViewed,
+              displayAdd,
+              displayDel,
+            } = resolveExperimentDisplay(summary, detail);
             const rawPath = active?.target_file ?? null;
             const label = rawPath ? rawPath.split("/").pop() || rawPath : summary.title;
             const fileUrl = active?.target_file_url ?? null;
-            const activeNoChange = active ? isNoChangeDiff(active) : false;
+            const activeNoChange = active && !forcedMissingVersion ? isNoChangeDiff(active) : false;
             const missing = computeMissingVersionsForDiffs(detail.diffs, conversationVersions);
             const latestMissing = missing.length > 0 ? missing[missing.length - 1] : null;
-            const vKey = experimentViewedKey(summary.id, active?.candidate_id ?? null);
-            const isViewed = Boolean(viewedMap[vKey]);
-            const displayAdd = active?.baseline_diff ? active.baseline_diff.added_lines : active?.added_lines ?? 0;
-            const displayDel = active?.baseline_diff ? active.baseline_diff.removed_lines : active?.removed_lines ?? 0;
             return (
               <div key={summary.id} className="as-file-jump-item">
                 <button
                   type="button"
-                  className={`as-file-jump-pill ${activeNoChange ? "is-no-change" : ""} ${isViewed ? "is-viewed" : ""}`}
+                  className={`as-file-jump-pill ${activeNoChange || forcedMissingVersion ? "is-no-change" : ""} ${isViewed ? "is-viewed" : ""}`}
                   title={rawPath ?? summary.title}
                   onClick={() => {
                     setCollapsedSections((prev) =>
-                      prev[summary.id] ? { ...prev, [summary.id]: false } : prev,
+                      prev[vKey] ? { ...prev, [vKey]: false } : prev,
                     );
                     document
                       .getElementById(`agg-exp-${summary.id}`)
@@ -544,7 +572,10 @@ export function AllDiffsView({
                 >
                   {isViewed && <span className="as-viewed-check">✓</span>}
                   <span className="as-file-jump-name">{label}</span>
-                  {active &&
+                  {forcedMissingVersion ? (
+                    <span className="as-delta-none">无 {forcedMissingVersion}</span>
+                  ) : (
+                    active &&
                     (activeNoChange ? (
                       <span className="as-delta-none">无改动</span>
                     ) : (
@@ -552,8 +583,9 @@ export function AllDiffsView({
                         <span className="as-delta-add">+{displayAdd}</span>
                         <span className="as-delta-del">-{displayDel}</span>
                       </span>
-                    ))}
-                  {!activeNoChange && latestMissing && (
+                    ))
+                  )}
+                  {!forcedMissingVersion && !activeNoChange && latestMissing && (
                     <span className="as-delta-none">无 {latestMissing}</span>
                   )}
                 </button>
