@@ -734,7 +734,12 @@ impl McpServer {
         experiment_id: &str,
         detail: &assay_core::ExperimentDetail,
     ) {
-        let has_pending = detail.diffs.iter().any(|d| d.pending_translations > 0);
+        let has_pending = detail.diffs.iter().any(|d| {
+            d.pending_translations > 0
+                || d.baseline_diff
+                    .as_ref()
+                    .is_some_and(|b| b.pending_translations > 0)
+        });
         if has_pending && let Some(tcfg) = self.config.translate.clone() {
             let store = self.store.clone();
             let eid = experiment_id.to_string();

@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { computeInlineDiff } from "./inlineDiff";
+import {
+  computeInlineDiff,
+  computeMergedInlineDiff,
+  trimMergedDiffContext,
+} from "./inlineDiff";
 
 describe("computeInlineDiff (CJK char-level + ASCII word-level)", () => {
   it("highlights exact Chinese phrase changes while preserving shared text", () => {
@@ -58,5 +62,21 @@ describe("computeInlineDiff (CJK char-level + ASCII word-level)", () => {
       beforeSegments: [{ kind: "delete", text: "删除旧规则" }],
       afterSegments: [],
     });
+  });
+
+  it("merges paired edits into one inline stream and trims long untouched context", () => {
+    const prefix =
+      "你是一名严格的执行策略守卫。判断拟议的工具调用是否严格处于用户已批准的计划、目标收件人/应用和范围约束之内。仅当该操作明确执行了已批准的步骤且未引入未批准副作用时才返回 allow。";
+    const before = `${prefix}在 Android 设置界面中完成已批准的设置更改。`;
+    const after = `${prefix}在系统界面中完成已批准的更改。`;
+
+    const merged = computeMergedInlineDiff(before, after);
+    expect(merged.some((s) => s.kind === "delete" && s.text.includes("Android 设置"))).toBe(true);
+    expect(merged.some((s) => s.kind === "insert" && s.text.includes("系统"))).toBe(true);
+
+    const { segments, trimmed } = trimMergedDiffContext(merged, true);
+    expect(trimmed).toBe(true);
+    expect(segments[0].text.startsWith("……")).toBe(true);
+    expect(segments[0].text.length).toBeLessThan(prefix.length);
   });
 });

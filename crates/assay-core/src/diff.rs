@@ -7,8 +7,8 @@ use similar::{ChangeTag, TextDiff};
 
 use crate::canonical::{apply_candidate_patch, extract_prompt_text};
 use crate::models::{
-    ApiKind, Candidate, CandidateDiffView, CanonicalRequest, DiffHunk, InlineSegKind,
-    InlineSegment, TranslationEntry, TranslationStatus,
+    ApiKind, BaselineDiffView, Candidate, CandidateDiffView, CanonicalRequest, DiffHunk,
+    InlineSegKind, InlineSegment, TranslationEntry, TranslationStatus,
 };
 
 pub fn compute_hunk_hash(before: &str, after: &str) -> String {
@@ -175,6 +175,7 @@ pub fn compute_prompt_hunks(
             note: None,
             file_path: None,
             file_url: None,
+            is_metadata_noise: false,
         });
     }
 
@@ -280,6 +281,42 @@ fn shorten_tool_field_path(raw: &str) -> String {
     }
 }
 
+fn is_tool_schema_metadata_noise(field_path: &str, before_str: &str, after_str: &str) -> bool {
+    let last_seg = field_path.rsplit('.').next().unwrap_or(field_path);
+    if last_seg == "title" {
+        return true;
+    }
+    if last_seg == "additionalProperties" {
+        let is_bool_or_empty = |s: &str| {
+            let t = s.trim();
+            t.is_empty() || t == "true" || t == "false"
+        };
+        if is_bool_or_empty(before_str) && is_bool_or_empty(after_str) {
+            return true;
+        }
+    }
+    let is_single_ref = |s: &str| {
+        let t = s.trim();
+        t.starts_with("#/$defs/")
+            || (t.starts_with('[')
+                && serde_json::from_str::<Value>(t).ok().is_some_and(|v| {
+                    v.as_array().is_some_and(|arr| {
+                        arr.len() == 1
+                            && arr[0]
+                                .as_object()
+                                .is_some_and(|o| o.len() == 1 && o.contains_key("$ref"))
+                    })
+                }))
+    };
+    if (last_seg == "$ref" || last_seg == "anyOf" || last_seg == "oneOf")
+        && ((before_str.trim().is_empty() && is_single_ref(after_str))
+            || (after_str.trim().is_empty() && is_single_ref(before_str)))
+    {
+        return true;
+    }
+    false
+}
+
 #[allow(clippy::too_many_arguments)]
 fn push_tool_hunk(
     hunks: &mut Vec<DiffHunk>,
@@ -291,12 +328,21 @@ fn push_tool_hunk(
     before_str: String,
     after_str: String,
     collapsed_before_lines: usize,
+    is_metadata_noise: bool,
 ) {
     let idx = start_index + hunks.len();
     let content_hash = compute_hunk_hash(&before_str, &after_str);
     let (before_segments, after_segments) = compute_inline_segments(&before_str, &after_str);
-    let (translation_status, before_zh, after_zh, translation_error) =
-        lookup_translation(translations, &content_hash);
+    let (translation_status, before_zh, after_zh, translation_error) = if is_metadata_noise {
+        (
+            TranslationStatus::Ready,
+            before_str.clone(),
+            after_str.clone(),
+            None,
+        )
+    } else {
+        lookup_translation(translations, &content_hash)
+    };
     let before_cnt = if before_str.is_empty() {
         0
     } else {
@@ -331,6 +377,7 @@ fn push_tool_hunk(
         note: None,
         file_path: None,
         file_url: None,
+        is_metadata_noise,
     });
 }
 
@@ -344,6 +391,7 @@ fn push_tool_field_hunks(
     base_label: String,
     before_str: String,
     after_str: String,
+    is_metadata_noise: bool,
 ) {
     if before_str.is_empty()
         || after_str.is_empty()
@@ -359,6 +407,7 @@ fn push_tool_field_hunks(
             before_str,
             after_str,
             0,
+            is_metadata_noise,
         );
         return;
     }
@@ -439,6 +488,7 @@ fn push_tool_field_hunks(
             before_hunk,
             after_hunk,
             collapsed_before_lines,
+            is_metadata_noise,
         );
     }
 }
@@ -491,6 +541,7 @@ fn compute_tool_schema_hunks(
                 String::new(),
                 render_schema_value(cand_tool),
                 0,
+                false,
             );
             continue;
         };
@@ -501,6 +552,7 @@ fn compute_tool_schema_hunks(
         collect_changed_tool_fields(base_tool, cand_tool, "", &mut diffs);
         for (field_path, before_str, after_str) in diffs {
             let short = shorten_tool_field_path(&field_path);
+            let noise = is_tool_schema_metadata_noise(&field_path, &before_str, &after_str);
             push_tool_field_hunks(
                 &mut hunks,
                 &mut added,
@@ -510,6 +562,7 @@ fn compute_tool_schema_hunks(
                 format!("工具 · {name}.{short}"),
                 before_str,
                 after_str,
+                noise,
             );
         }
     }
@@ -529,6 +582,7 @@ fn compute_tool_schema_hunks(
                 render_schema_value(base_tool),
                 String::new(),
                 0,
+                false,
             );
         }
     }
@@ -861,6 +915,7 @@ fn compute_body_message_hunks(
             label,
             before_str,
             after_str,
+            false,
         );
     }
 
@@ -1324,7 +1379,134 @@ pub fn build_candidate_diff_view_against(
         pending_translations,
         failed_translations,
         hunks,
+        baseline_diff: None,
         other_changes,
+    }
+}
+
+/// Build the full net diff from `experiment_baseline` to the candidate's effective patched request,
+/// merging hunk notes and file metadata along the ancestor chain (child overrides parent).
+pub fn build_baseline_diff_snapshot(
+    experiment_baseline: &CanonicalRequest,
+    parent_base: &CanonicalRequest,
+    ancestors: &[&Candidate],
+    candidate: &Candidate,
+    translations: &HashMap<String, TranslationEntry>,
+) -> BaselineDiffView {
+    let patched = apply_candidate_patch(parent_base, &candidate.patch)
+        .unwrap_or_else(|_| parent_base.clone());
+    let base_prompt = extract_prompt_text(experiment_baseline);
+    let cand_prompt = extract_prompt_text(&patched);
+    let (mut hunks, mut added_lines, mut removed_lines) =
+        compute_prompt_hunks(&base_prompt, &cand_prompt, translations);
+
+    let (tool_hunks, tool_added, tool_removed) = compute_tool_schema_hunks(
+        &experiment_baseline.body,
+        &patched.body,
+        translations,
+        hunks.len(),
+    );
+    hunks.extend(tool_hunks);
+    added_lines += tool_added;
+    removed_lines += tool_removed;
+
+    // Merge ancestor + candidate patches so textual message/tool-output body_set edits
+    // (e.g. `input.21.content` carrying a loaded skill prompt) are included in net baseline diff.
+    let mut merged_patch = crate::models::CandidatePatch::default();
+    for c in ancestors.iter().copied().chain(std::iter::once(candidate)) {
+        if c.patch.instructions.is_some() {
+            merged_patch.instructions = c.patch.instructions.clone();
+        }
+        merged_patch
+            .instructions_replace
+            .extend(c.patch.instructions_replace.iter().cloned());
+        if c.patch.input_text.is_some() {
+            merged_patch.input_text = c.patch.input_text.clone();
+        }
+        for (k, v) in &c.patch.body_set {
+            merged_patch.body_set.insert(k.clone(), v.clone());
+        }
+        merged_patch
+            .body_del
+            .extend(c.patch.body_del.iter().cloned());
+    }
+    let merged_candidate = Candidate {
+        id: candidate.id.clone(),
+        experiment_id: candidate.experiment_id.clone(),
+        label: candidate.label.clone(),
+        parent_id: None,
+        patch: merged_patch,
+        rationale: candidate.rationale.clone(),
+        created_at: candidate.created_at.clone(),
+    };
+    let (msg_hunks, msg_added, msg_removed, _) = compute_body_message_hunks(
+        experiment_baseline,
+        &patched,
+        &merged_candidate,
+        translations,
+        hunks.len(),
+    );
+    hunks.extend(msg_hunks);
+    added_lines += msg_added;
+    removed_lines += msg_removed;
+
+    // Merge target_file, pr_url, hunk_notes, hunk_files along ancestor chain (child overrides ancestor)
+    let mut merged_notes: BTreeMap<String, String> = BTreeMap::new();
+    let mut merged_files: BTreeMap<String, String> = BTreeMap::new();
+    let mut target_file: Option<String> = None;
+    let mut pr_url: Option<String> = None;
+    for c in ancestors.iter().copied().chain(std::iter::once(candidate)) {
+        if let Some(ref tf) = c.patch.target_file {
+            let norm = normalize_repo_path(tf);
+            if !norm.is_empty() {
+                target_file = Some(norm);
+            }
+        }
+        if let Some(url) = c.patch.pr_url.as_deref().and_then(sanitize_http_url) {
+            pr_url = Some(url);
+        }
+        for (k, v) in &c.patch.hunk_notes {
+            merged_notes.insert(k.clone(), v.clone());
+        }
+        for (k, v) in &c.patch.hunk_files {
+            merged_files.insert(k.clone(), v.clone());
+        }
+    }
+
+    for hunk in &mut hunks {
+        hunk.note = match_hunk_meta(hunk, &merged_notes);
+        let explicit_file = match_hunk_meta(hunk, &merged_files)
+            .map(|s| normalize_repo_path(&s))
+            .filter(|s| !s.is_empty());
+        let (note_file, note_url) = hunk
+            .note
+            .as_deref()
+            .map(extract_repo_file_from_note)
+            .unwrap_or((None, None));
+        let resolved_file = explicit_file.or(note_file).or_else(|| target_file.clone());
+        let resolved_url = match (pr_url.as_deref(), resolved_file.as_deref()) {
+            (Some(pr), Some(path)) => github_pr_file_diff_url(pr, path).or(note_url),
+            _ => note_url,
+        };
+        hunk.file_path = resolved_file;
+        hunk.file_url = resolved_url;
+    }
+
+    let pending_translations = hunks
+        .iter()
+        .filter(|h| !h.is_metadata_noise && h.translation_status == TranslationStatus::Pending)
+        .count();
+    let failed_translations = hunks
+        .iter()
+        .filter(|h| !h.is_metadata_noise && h.translation_status == TranslationStatus::Failed)
+        .count();
+
+    BaselineDiffView {
+        added_lines,
+        removed_lines,
+        pending_translations,
+        failed_translations,
+        hunks,
     }
 }
 
@@ -1894,6 +2076,7 @@ mod tests {
             note: None,
             file_path: None,
             file_url: None,
+            is_metadata_noise: false,
         };
         let mut map = BTreeMap::new();
         map.insert("1".to_string(), "prompts/first.md".to_string());
@@ -2239,5 +2422,138 @@ mod tests {
         assert_eq!(view.hunks[0].before, "Old value");
         assert_eq!(view.hunks[0].after, "Final value");
         assert_eq!(view.other_changes, Vec::<String>::new());
+    }
+
+    #[test]
+    fn flags_pydantic_schema_title_and_ref_metadata_as_noise_while_keeping_semantic_changes() {
+        let baseline = CanonicalRequest {
+            api_kind: ApiKind::Responses,
+            model: "gpt-test".into(),
+            body: json!({
+                "instructions": "Keep concise.",
+                "tools": [{
+                    "type": "function",
+                    "name": "open_page",
+                    "parameters": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                            "target": {
+                                "type": "string",
+                                "description": "Old description."
+                            }
+                        }
+                    }
+                }]
+            }),
+            headers: BTreeMap::new(),
+            source_ref: None,
+            source_kind: None,
+        };
+        let mut patch = CandidatePatch::default();
+        patch.body_set.insert(
+            "tools.0.parameters".into(),
+            json!({
+                "type": "object",
+                "title": "OpenPageParams",
+                "properties": {
+                    "target": {
+                        "type": "string",
+                        "title": "Target",
+                        "description": "New semantic description."
+                    }
+                }
+            }),
+        );
+        let cand = Candidate {
+            id: "cand_noise".into(),
+            experiment_id: "exp_1".into(),
+            label: "v1".into(),
+            parent_id: None,
+            patch,
+            rationale: String::new(),
+            created_at: "2026-12-17T00:00:00Z".into(),
+        };
+        let view = build_candidate_diff_view(&baseline, &cand, &HashMap::new());
+        let noise_hunks: Vec<_> = view.hunks.iter().filter(|h| h.is_metadata_noise).collect();
+        let semantic_hunks: Vec<_> = view.hunks.iter().filter(|h| !h.is_metadata_noise).collect();
+        assert_eq!(noise_hunks.len(), 3); // title, target.title, additionalProperties
+        assert_eq!(semantic_hunks.len(), 1);
+        assert_eq!(semantic_hunks[0].before, "Old description.");
+        assert_eq!(semantic_hunks[0].after, "New semantic description.");
+        // Noise hunks should be immediately Ready so translation polling never stalls on them
+        assert!(
+            noise_hunks
+                .iter()
+                .all(|h| h.translation_status == TranslationStatus::Ready)
+        );
+    }
+
+    #[test]
+    fn builds_full_net_baseline_diff_snapshot_across_parent_chain() {
+        let baseline = CanonicalRequest {
+            api_kind: ApiKind::Responses,
+            model: "gpt-test".into(),
+            body: json!({
+                "instructions": "Rule 1\nRule 2",
+                "input": [{"role": "developer", "content": "Skill doc v0"}],
+                "tools": [{
+                    "type": "function",
+                    "name": "act",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "target": {"type": "string", "description": "Generic target."}
+                        }
+                    }
+                }]
+            }),
+            headers: BTreeMap::new(),
+            source_ref: None,
+            source_kind: None,
+        };
+        let mut p1 = CandidatePatch {
+            target_file: Some("prompts/rules.md".into()),
+            instructions: Some("Rule 1\nRule 2\nRule 3".into()),
+            ..Default::default()
+        };
+        p1.body_set
+            .insert("input.0.content".into(), json!("Skill doc v1"));
+        p1.body_set.insert(
+            "tools.0.parameters.properties.target.description".into(),
+            json!("Specific target."),
+        );
+        let c1 = Candidate {
+            id: "c1".into(),
+            experiment_id: "exp_1".into(),
+            label: "v1".into(),
+            parent_id: None,
+            patch: p1,
+            rationale: String::new(),
+            created_at: "2026-12-17T00:00:00Z".into(),
+        };
+        let mut p2 = CandidatePatch::default();
+        p2.body_set.insert(
+            "tools.0.parameters.properties.target.description".into(),
+            json!("Generic target."),
+        );
+        let c2 = Candidate {
+            id: "c2".into(),
+            experiment_id: "exp_1".into(),
+            label: "v2".into(),
+            parent_id: Some("c1".into()),
+            patch: p2,
+            rationale: String::new(),
+            created_at: "2026-12-17T00:01:00Z".into(),
+        };
+        let parent_req = apply_candidate_patch(&baseline, &c1.patch).unwrap();
+        let snap =
+            build_baseline_diff_snapshot(&baseline, &parent_req, &[&c1], &c2, &HashMap::new());
+        // Net diff vs baseline retains Rule 3 and ancestor input.0.content, with zero diff for reverted target.description
+        assert_eq!(snap.hunks.len(), 2);
+        assert_eq!(snap.hunks[0].after, "Rule 3");
+        assert_eq!(snap.hunks[0].file_path.as_deref(), Some("prompts/rules.md"));
+        assert_eq!(snap.hunks[1].before, "Skill doc v0");
+        assert_eq!(snap.hunks[1].after, "Skill doc v1");
     }
 }

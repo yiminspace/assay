@@ -192,6 +192,13 @@ function roleMeta(msg: RunMessageItem): { label: string; tone: string } {
       return { label: "Tool Result", tone: "is-tool-res" };
     case "reasoning":
       return { label: "Reasoning", tone: "is-reasoning" };
+    case "decision_question":
+      return { label: "Decision Question", tone: "is-tool" };
+    case "decision":
+      return {
+        label: `Decision${msg.name ? ` · ${msg.name}` : ""}`,
+        tone: "is-assistant",
+      };
     default:
       return { label: msg.role, tone: "is-assistant" };
   }
@@ -843,6 +850,64 @@ export function RunsView({
         <div className="as-detail-scroll" ref={scrollPaneRef} data-testid="run-detail-scroll">
           {detailTab === "messages" && (
             <div className="as-messages-list" data-testid="run-messages">
+              {displayedRun.summary.decisions && displayedRun.summary.decisions.length > 0 && (
+                <div className="as-decisions-panel" data-testid="run-decisions-panel">
+                  {displayedRun.summary.decisions.map((dec, dIdx) => {
+                    const probs = dec.probabilities ?? [];
+                    return (
+                      <div key={`${dec.name}-${dIdx}`} className="as-decision-card">
+                        <div className="as-decision-head">
+                          <span className="as-decision-name">{dec.name}</span>
+                          <div className="as-decision-badges">
+                            {dec.choice && (
+                              <span
+                                className={`as-status-pill ${dec.choice === "deny" ? "is-fail" : "is-pass"}`}
+                              >
+                                {dec.choice}
+                              </span>
+                            )}
+                            {dec.probability !== undefined && dec.probability !== null && (
+                              <span className="as-decision-conf">
+                                {(dec.probability * 100).toFixed(1)}%
+                              </span>
+                            )}
+                            {dec.confidence !== undefined && dec.confidence !== null && (
+                              <span className="as-decision-conf">
+                                conf {dec.confidence.toFixed(2)}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                        {probs.length > 0 && (
+                          <div className="as-decision-bars">
+                            {probs.map((p) => {
+                              const pct = Math.max(0, Math.min(100, Math.round(p.probability * 100)));
+                              const isChosen = dec.choice === p.value;
+                              const isDeny = p.value.toLowerCase() === "deny";
+                              return (
+                                <div key={p.value} className="as-decision-bar-row">
+                                  <span
+                                    className={`as-decision-val ${isChosen ? "is-chosen" : ""}`}
+                                  >
+                                    {p.value}
+                                  </span>
+                                  <span className="as-decision-track">
+                                    <span
+                                      className={`as-decision-fill ${isDeny ? "is-deny" : "is-allow"}`}
+                                      style={{ width: `${pct}%` }}
+                                    />
+                                  </span>
+                                  <span className="as-decision-pct">{pct}%</span>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
               {loadingRunId === displayedRun.id && messages.length === 0 ? (
                 <div className="as-empty">加载对话上下文…</div>
               ) : messages.length === 0 ? (

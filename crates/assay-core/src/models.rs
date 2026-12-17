@@ -8,6 +8,7 @@ use serde_json::Value;
 pub enum ApiKind {
     Responses,
     Chat,
+    Decisions,
 }
 
 impl ApiKind {
@@ -15,6 +16,7 @@ impl ApiKind {
         match self {
             Self::Responses => "/v1/responses",
             Self::Chat => "/v1/chat/completions",
+            Self::Decisions => "/v1/decisions",
         }
     }
 }
@@ -216,12 +218,35 @@ pub struct UsageSummary {
     pub total_tokens: Option<u64>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DecisionProbability {
+    pub value: String,
+    pub probability: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DecisionAnswerSummary {
+    pub name: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub choice: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probability: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confidence: Option<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub probabilities: Vec<DecisionProbability>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ResponseSummary {
     #[serde(default)]
     pub text: String,
     #[serde(default)]
     pub tool_calls: Vec<ToolCallSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub decisions: Vec<DecisionAnswerSummary>,
     #[serde(default)]
     pub usage: UsageSummary,
     #[serde(default)]
@@ -349,6 +374,17 @@ pub struct DiffHunk {
     pub file_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_url: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_metadata_noise: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BaselineDiffView {
+    pub added_lines: usize,
+    pub removed_lines: usize,
+    pub pending_translations: usize,
+    pub failed_translations: usize,
+    pub hunks: Vec<DiffHunk>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -374,6 +410,8 @@ pub struct CandidateDiffView {
     pub pending_translations: usize,
     pub failed_translations: usize,
     pub hunks: Vec<DiffHunk>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_diff: Option<BaselineDiffView>,
     pub other_changes: Vec<String>,
 }
 

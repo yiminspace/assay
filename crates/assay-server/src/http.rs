@@ -141,7 +141,12 @@ async fn api_get_experiment(
     AxumPath(id): AxumPath<String>,
 ) -> std::result::Result<Json<Value>, ApiErr> {
     let detail = state.store.get_experiment_detail(&id)?;
-    let has_pending = detail.diffs.iter().any(|d| d.pending_translations > 0);
+    let has_pending = detail.diffs.iter().any(|d| {
+        d.pending_translations > 0
+            || d.baseline_diff
+                .as_ref()
+                .is_some_and(|b| b.pending_translations > 0)
+    });
     if has_pending && let Some(tcfg) = state.config.translate.clone() {
         let store = state.store.clone();
         let tx = state.events_tx.clone();

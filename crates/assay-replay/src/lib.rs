@@ -337,6 +337,11 @@ pub fn build_continuation_request(
                 }
             }
         }
+        ApiKind::Decisions => {
+            return Err(AssayError::Validation(
+                "tool continuation is not supported for /v1/decisions requests".into(),
+            ));
+        }
     }
 
     if let Some(patch_obj) = context_patch.and_then(Value::as_object) {
@@ -375,8 +380,11 @@ pub async fn execute_replay(
     }
 
     let mut req = apply_candidate_patch(base_request, &effective_patch)?;
-    if let Some(obj) = req.body.as_object_mut() {
-        obj.insert("stream".to_string(), Value::Bool(options.stream));
+    let use_stream = options.stream && req.api_kind != ApiKind::Decisions;
+    if req.api_kind != ApiKind::Decisions
+        && let Some(obj) = req.body.as_object_mut()
+    {
+        obj.insert("stream".to_string(), Value::Bool(use_stream));
     }
 
     let path = options
@@ -444,7 +452,7 @@ pub async fn execute_replay(
                 last_status_code = Some(code);
                 let ok = resp.status().is_success();
                 let mut stream_err: Option<String> = None;
-                let mut parsed = if options.stream && ok {
+                let mut parsed = if use_stream && ok {
                     match consume_sse_response(resp, req.api_kind).await {
                         Ok(val) => val,
                         Err((partial, err_msg)) => {
@@ -672,6 +680,7 @@ async fn consume_sse_response(
                     }
                 }
             }
+            ApiKind::Decisions => {}
         }
     };
 
@@ -776,6 +785,10 @@ async fn consume_sse_response(
                     }]
                 })
             }
+            ApiKind::Decisions => json!({
+                "id": resp_id,
+                "answers": []
+            }),
         }
     };
 

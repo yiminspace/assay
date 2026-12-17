@@ -11,12 +11,17 @@ import { resolveComposerKeyAction } from "../lib/composerKeys";
 import { parseMarkdownLinks } from "../lib/format";
 import { groupHunksByFile } from "../lib/fileGroups";
 import { extractMarkdownLinks, resolveHunkLinks } from "../lib/hunkLinks";
-import { computeInlineDiff } from "../lib/inlineDiff";
+import {
+  computeInlineDiff,
+  computeMergedInlineDiff,
+  trimMergedDiffContext,
+} from "../lib/inlineDiff";
 import {
   isOriginalCollapsed,
   originalCollapseKey,
   type OriginalCollapseState,
 } from "../lib/originalCollapse";
+import { fileViewedKey, type ViewedMap } from "../lib/viewedState";
 import { IconCheck, IconChevronDown, IconExternal, IconPlus, IconRefresh, IconX } from "./Icons";
 
 interface ComposerAnchor {
@@ -46,6 +51,14 @@ interface DiffViewProps {
   onToggleBilingualWide: () => void;
   onRetryTranslation: () => void;
   onOpenLink: (url: string) => void;
+  viewedMap?: ViewedMap;
+  onToggleViewed?: (key: string) => void;
+  hideCandidateTabs?: boolean;
+  compactAggregated?: boolean;
+  diffBaseModeOverride?: "baseline" | "parent";
+  diffLayoutMode?: "merged" | "split";
+  onChangeDiffLayoutMode?: (mode: "merged" | "split") => void;
+  forcedMissingVersion?: string | null;
   onSubmitComment: (params: {
     candidateId: string;
     hunk: DiffHunk;
@@ -78,11 +91,22 @@ export function DiffView({
   onToggleBilingualWide,
   onRetryTranslation,
   onOpenLink,
+  viewedMap,
+  onToggleViewed,
+  hideCandidateTabs = false,
+  compactAggregated = false,
+  diffBaseModeOverride,
+  diffLayoutMode = "merged",
+  onChangeDiffLayoutMode,
+  forcedMissingVersion = null,
   onSubmitComment,
   onDeleteComment,
 }: DiffViewProps) {
   const [expandedLargeHunks, setExpandedLargeHunks] = useState<Record<string, boolean>>({});
   const [collapsedFileGroups, setCollapsedFileGroups] = useState<Record<string, boolean>>({});
+  const [expandedNoiseGroups, setExpandedNoiseGroups] = useState<Record<string, boolean>>({});
+  const [localDiffBaseMode, setLocalDiffBaseMode] = useState<"baseline" | "parent">("baseline");
+  const diffBaseMode = diffBaseModeOverride ?? localDiffBaseMode;
   const [composerAnchor, setComposerAnchor] = useState<ComposerAnchor | null>(null);
   const [draftText, setDraftText] = useState("");
   const [submitting, setSubmitting] = useState(false);
@@ -117,19 +141,29 @@ export function DiffView({
     });
   }, [missingVersionsKey]);
 
+  const useBaselineDiff = Boolean(
+    activeDiff?.baseline_diff && diffBaseMode === "baseline",
+  );
+  const effectiveHunks = useMemo(() => {
+    if (!activeDiff) return [];
+    return useBaselineDiff && activeDiff.baseline_diff
+      ? activeDiff.baseline_diff.hunks
+      : activeDiff.hunks;
+  }, [activeDiff, useBaselineDiff]);
+
   const zhSegmentsByHunk = useMemo(() => {
     const map = new Map<
       string,
       { beforeSegments: InlineSegment[]; afterSegments: InlineSegment[] }
     >();
     if (!activeDiff) return map;
-    for (const h of activeDiff.hunks) {
+    for (const h of effectiveHunks) {
       if (h.translation_status === "ready") {
         map.set(h.hunk_id, computeInlineDiff(h.before_zh, h.after_zh));
       }
     }
     return map;
-  }, [activeDiff]);
+  }, [activeDiff, effectiveHunks]);
 
   const rationaleLinks = useMemo(
     () => (activeDiff ? extractMarkdownLinks(activeDiff.rationale) : []),
@@ -139,9 +173,9 @@ export function DiffView({
   const fileGrouping = useMemo(
     () =>
       activeDiff
-        ? groupHunksByFile(activeDiff.hunks, activeDiff.target_file, activeDiff.target_file_url)
+        ? groupHunksByFile(effectiveHunks, activeDiff.target_file, activeDiff.target_file_url)
         : { grouped: false, groups: [] },
-    [activeDiff],
+    [activeDiff, effectiveHunks],
   );
 
   if (!activeDiff) {
@@ -154,11 +188,29 @@ export function DiffView({
 
   const candidateReviews = reviews.filter((r) => r.candidate_id === activeDiff.candidate_id);
   const submitMode: "context" | "copy" = capabilities.canUpdateContext ? "context" : "copy";
-  const promptHunkCount = activeDiff.hunks.filter((h) => h.before_start > 0 || h.after_start > 0).length;
+  const effectiveAddedLines =
+    useBaselineDiff && activeDiff.baseline_diff
+      ? activeDiff.baseline_diff.added_lines
+      : activeDiff.added_lines;
+  const effectiveRemovedLines =
+    useBaselineDiff && activeDiff.baseline_diff
+      ? activeDiff.baseline_diff.removed_lines
+      : activeDiff.removed_lines;
+  const effectivePendingTranslations =
+    useBaselineDiff && activeDiff.baseline_diff
+      ? activeDiff.baseline_diff.pending_translations
+      : activeDiff.pending_translations;
+  const effectiveFailedTranslations =
+    useBaselineDiff && activeDiff.baseline_diff
+      ? activeDiff.baseline_diff.failed_translations
+      : activeDiff.failed_translations;
+  const semanticHunkCount = effectiveHunks.filter((h) => !h.is_metadata_noise).length;
+  const noiseHunkCount = effectiveHunks.length - semanticHunkCount;
+  const promptHunkCount = effectiveHunks.filter((h) => h.before_start > 0 || h.after_start > 0).length;
   const allHunksHaveExplicitNotes =
-    activeDiff.hunks.length > 0 && activeDiff.hunks.every((h) => Boolean(h.note?.trim()));
+    effectiveHunks.length > 0 && effectiveHunks.every((h) => Boolean(h.note?.trim()));
   const inlineSingleRationale =
-    activeDiff.hunks.length === 1 && !activeDiff.hunks[0].note?.trim() && activeDiff.rationale.trim() !== "";
+    effectiveHunks.length === 1 && !effectiveHunks[0].note?.trim() && activeDiff.rationale.trim() !== "";
   const showTopRationale =
     activeDiff.rationale.trim() !== "" && !allHunksHaveExplicitNotes && !inlineSingleRationale;
 
@@ -262,7 +314,11 @@ export function DiffView({
       hunk.before_zh.length,
       hunk.after_zh.length,
     );
-    const isOversized = maxLines > 18 || maxChars > 1400;
+    const isSingleParagraphEdit =
+      maxLines <= 3 && hunk.before.trim().length > 0 && hunk.after.trim().length > 0;
+    const isOversized = isSingleParagraphEdit
+      ? maxChars > 3200
+      : maxLines > 18 || maxChars > 1400;
     const largeKey = `${activeDiff.candidate_id}:${hunk.hunk_id}`;
     const isClamped = isOversized && !expandedLargeHunks[largeKey];
 
@@ -349,6 +405,7 @@ export function DiffView({
                     lang="zh"
                     beforeSegs={zhInline.beforeSegments}
                     afterSegs={zhInline.afterSegments}
+                    layoutMode={diffLayoutMode}
                     mono={false}
                     primaryTestIdSide={primarySide}
                     activeAnchor={composerAnchor}
@@ -362,6 +419,7 @@ export function DiffView({
                     lang="en"
                     beforeSegs={hunk.before_segments}
                     afterSegs={hunk.after_segments}
+                    layoutMode={diffLayoutMode}
                     mono
                     activeAnchor={composerAnchor}
                     onCommentBlock={(side) => openComposerFor(hunk.hunk_id, side, "en")}
@@ -377,6 +435,7 @@ export function DiffView({
                       lang="zh"
                       beforeSegs={zhInline.beforeSegments}
                       afterSegs={zhInline.afterSegments}
+                      layoutMode={diffLayoutMode}
                       mono={false}
                       primaryTestIdSide={primarySide}
                       activeAnchor={composerAnchor}
@@ -393,6 +452,7 @@ export function DiffView({
                           lang="en"
                           beforeSegs={hunk.before_segments}
                           afterSegs={hunk.after_segments}
+                          layoutMode={diffLayoutMode}
                           mono
                           activeAnchor={composerAnchor}
                           onCommentBlock={(side) =>
@@ -408,6 +468,7 @@ export function DiffView({
                     lang="en"
                     beforeSegs={hunk.before_segments}
                     afterSegs={hunk.after_segments}
+                    layoutMode={diffLayoutMode}
                     mono
                     primaryTestIdSide={primarySide}
                     activeAnchor={composerAnchor}
@@ -551,14 +612,15 @@ export function DiffView({
   );
   const normalizedMissingVersions = missingVersions ?? [];
   const activeMissingVersion =
-    selectedMissingVersion && normalizedMissingVersions.includes(selectedMissingVersion)
+    forcedMissingVersion ??
+    (selectedMissingVersion && normalizedMissingVersions.includes(selectedMissingVersion)
       ? selectedMissingVersion
-      : null;
+      : null);
   const tabItems = buildCandidateTabItems(diffs, normalizedMissingVersions);
 
   return (
     <div className="as-diff-view" data-testid="diff-view">
-      {tabItems.length > 0 && (
+      {!hideCandidateTabs && tabItems.length > 0 && (
         <div className="as-cand-strip" role="tablist" aria-label="Candidates">
           {tabItems.map((item) => {
             if (item.kind === "missing") {
@@ -652,7 +714,7 @@ export function DiffView({
         </>
       ) : (
         <>
-          <div className="as-meta-bar">
+          <div className={`as-meta-bar ${compactAggregated ? "is-compact-agg" : ""}`}>
         <div className="as-meta-left">
           <span className="as-cand-title">{activeDiff.label}</span>
           {adoptedCandidateId &&
@@ -723,39 +785,76 @@ export function DiffView({
                 <IconExternal />
               </button>
             )}
-          {activeDiff.base_label && (
-            <span
-              className="as-badge is-base"
-              data-testid="diff-base-badge"
-              title={`相对于候选「${activeDiff.base_label}」的增量改动`}
-            >
-              基于 {activeDiff.base_label}
-            </span>
-          )}
+          {activeDiff.base_label &&
+            !diffBaseModeOverride &&
+            (activeDiff.baseline_diff ? (
+              <div
+                className="as-diff-mode-switch"
+                role="group"
+                aria-label="Diff 对比基准"
+                data-testid="diff-mode-switch"
+              >
+                <button
+                  type="button"
+                  className={`as-diff-mode-btn ${useBaselineDiff ? "is-active" : ""}`}
+                  data-testid="diff-mode-baseline"
+                  onClick={() => setLocalDiffBaseMode("baseline")}
+                  title="显示此版本相对线上基线的完整最终净改动"
+                >
+                  相对基线
+                </button>
+                <button
+                  type="button"
+                  className={`as-diff-mode-btn ${!useBaselineDiff ? "is-active" : ""}`}
+                  data-testid="diff-base-badge"
+                  onClick={() => setLocalDiffBaseMode("parent")}
+                  title={`仅显示相对于候选「${activeDiff.base_label}」的增量改动`}
+                >
+                  基于 {activeDiff.base_label}
+                </button>
+              </div>
+            ) : (
+              <span
+                className="as-badge is-base"
+                data-testid="diff-base-badge"
+                title={`相对于候选「${activeDiff.base_label}」的增量改动`}
+              >
+                基于 {activeDiff.base_label}
+              </span>
+            ))}
           {activeNoChange ? (
             <span className="as-delta-none">无改动</span>
           ) : (
             <span className="as-delta">
-              <span className="as-delta-add">+{activeDiff.added_lines}</span>
-              <span className="as-delta-del">-{activeDiff.removed_lines}</span>
+              <span className="as-delta-add">+{effectiveAddedLines}</span>
+              <span className="as-delta-del">-{effectiveRemovedLines}</span>
             </span>
           )}
-          {activeDiff.hunks.length > 1 && (
+          {semanticHunkCount > 1 && (
             <span className="as-hunk-count" data-testid="hunk-count">
-              {activeDiff.hunks.length} 处改动
+              {semanticHunkCount} 处改动
             </span>
           )}
-          {activeDiff.pending_translations > 0 && translationConfigured && (
+          {noiseHunkCount > 0 && (
+            <span
+              className="as-badge is-noise"
+              data-testid="noise-hunk-count"
+              title="已自动折叠 Pydantic/JSON Schema 的 title、ref 等无语义元数据差异"
+            >
+              已折叠 {noiseHunkCount} 处噪音
+            </span>
+          )}
+          {effectivePendingTranslations > 0 && translationConfigured && (
             <span className="as-badge is-pending" data-testid="translation-pending-badge">
-              翻译中 ({activeDiff.pending_translations})
+              翻译中 ({effectivePendingTranslations})
             </span>
           )}
-          {activeDiff.pending_translations > 0 && !translationConfigured && (
+          {effectivePendingTranslations > 0 && !translationConfigured && (
             <span className="as-badge" data-testid="translation-unconfigured-badge">
               未配置翻译
             </span>
           )}
-          {activeDiff.failed_translations > 0 && (
+          {effectiveFailedTranslations > 0 && (
             <button
               type="button"
               className="as-badge is-error as-badge-btn"
@@ -766,6 +865,35 @@ export function DiffView({
             </button>
           )}
         </div>
+        {!compactAggregated &&
+          onChangeDiffLayoutMode &&
+          effectiveHunks.some((h) => !h.is_metadata_noise && h.before.length > 0 && h.after.length > 0) && (
+            <div
+              className="as-diff-mode-switch"
+              role="group"
+              aria-label="Diff 展示样式"
+              data-testid="diff-layout-switch"
+            >
+              <button
+                type="button"
+                className={`as-diff-mode-btn ${diffLayoutMode === "merged" ? "is-active" : ""}`}
+                data-testid="diff-layout-merged"
+                onClick={() => onChangeDiffLayoutMode("merged")}
+                title="单卡合并展示词级增删高亮，自动裁剪未改上下文"
+              >
+                合并词级
+              </button>
+              <button
+                type="button"
+                className={`as-diff-mode-btn ${diffLayoutMode === "split" ? "is-active" : ""}`}
+                data-testid="diff-layout-split"
+                onClick={() => onChangeDiffLayoutMode("split")}
+                title="经典上下红/绿双块对照展示"
+              >
+                上下分块
+              </button>
+            </div>
+          )}
         {isWide && (
           <button
             type="button"
@@ -794,7 +922,7 @@ export function DiffView({
         </div>
       )}
 
-      {activeDiff.hunks.length === 0 ? (
+      {effectiveHunks.length === 0 ? (
         activeNoChange ? (
           <div className="as-nochange-card" data-testid="diff-no-change-state">
             <div className="as-nochange-title">此版本相对基线无改动（保持原样，无需落码）</div>
@@ -816,6 +944,8 @@ export function DiffView({
             {fileGrouping.groups.map((group, gi) => {
               const anchorId = `diff-file-${experimentId}-${activeDiff.candidate_id}-${gi}`;
               const collapseKey = `${activeDiff.candidate_id}:${group.key}`;
+              const vKey = fileViewedKey(experimentId, activeDiff.candidate_id, group.key);
+              const isViewed = Boolean(viewedMap?.[vKey]);
               const displayPath = group.filePath ?? "其他改动";
               const shortName = group.filePath
                 ? (group.filePath.split("/").filter(Boolean).pop() ?? group.filePath)
@@ -824,7 +954,7 @@ export function DiffView({
                 <button
                   key={group.key}
                   type="button"
-                  className="as-file-jump-pill"
+                  className={`as-file-jump-pill ${isViewed ? "is-viewed" : ""}`}
                   data-testid={`diff-file-jump-${gi}`}
                   title={displayPath}
                   onClick={() => {
@@ -836,6 +966,7 @@ export function DiffView({
                       ?.scrollIntoView({ behavior: "smooth", block: "start" });
                   }}
                 >
+                  {isViewed && <span className="as-viewed-check">✓</span>}
                   <span className="as-file-jump-name">{shortName}</span>
                   <span className="as-delta">
                     <span className="as-delta-add">+{group.addedLines}</span>
@@ -850,13 +981,22 @@ export function DiffView({
             {fileGrouping.groups.map((group, gi) => {
               const anchorId = `diff-file-${experimentId}-${activeDiff.candidate_id}-${gi}`;
               const collapseKey = `${activeDiff.candidate_id}:${group.key}`;
-              const isCollapsed = Boolean(collapsedFileGroups[collapseKey]);
+              const vKey = fileViewedKey(experimentId, activeDiff.candidate_id, group.key);
+              const isViewed = Boolean(viewedMap?.[vKey]);
+              const isCollapsed =
+                collapsedFileGroups[collapseKey] !== undefined
+                  ? Boolean(collapsedFileGroups[collapseKey])
+                  : isViewed;
               const displayPath = group.filePath ?? "其他改动";
+              const semanticItems = group.items.filter((it) => !it.hunk.is_metadata_noise);
+              const noiseItems = group.items.filter((it) => Boolean(it.hunk.is_metadata_noise));
+              const noiseKey = `${activeDiff.candidate_id}:${group.key}:noise`;
+              const noiseOpen = Boolean(expandedNoiseGroups[noiseKey]);
               return (
                 <section
                   key={group.key}
                   id={anchorId}
-                  className={`as-file-group ${isCollapsed ? "is-collapsed" : ""}`}
+                  className={`as-file-group ${isCollapsed ? "is-collapsed" : ""} ${isViewed ? "is-viewed" : ""}`}
                   data-testid={`diff-file-group-${gi}`}
                 >
                   <header className="as-file-group-head">
@@ -868,7 +1008,7 @@ export function DiffView({
                       onClick={() =>
                         setCollapsedFileGroups((prev) => ({
                           ...prev,
-                          [collapseKey]: !prev[collapseKey],
+                          [collapseKey]: !isCollapsed,
                         }))
                       }
                     >
@@ -882,7 +1022,9 @@ export function DiffView({
                         <span className="as-delta-add">+{group.addedLines}</span>
                         <span className="as-delta-del">-{group.removedLines}</span>
                       </span>
-                      <span className="as-hunk-count">{group.items.length} 处</span>
+                      <span className="as-hunk-count">
+                        {semanticItems.length > 0 ? `${semanticItems.length} 处` : `${group.items.length} 处`}
+                      </span>
                       {group.fileUrl && (
                         <button
                           type="button"
@@ -895,11 +1037,60 @@ export function DiffView({
                           <IconExternal />
                         </button>
                       )}
+                      {onToggleViewed && (
+                        <label
+                          className={`as-viewed-pill ${isViewed ? "is-checked" : ""}`}
+                          data-testid={`diff-file-viewed-${gi}`}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={isViewed}
+                            onChange={() => {
+                              const next = !isViewed;
+                              onToggleViewed(vKey);
+                              setCollapsedFileGroups((prev) => ({
+                                ...prev,
+                                [collapseKey]: next,
+                              }));
+                            }}
+                          />
+                          <span>{isViewed ? "已查看" : "已查看"}</span>
+                        </label>
+                      )}
                     </div>
                   </header>
                   {!isCollapsed && (
                     <div className="as-file-group-body">
-                      {group.items.map((item) => renderHunk(item.hunk, item.globalIndex))}
+                      {semanticItems.map((item) => renderHunk(item.hunk, item.globalIndex))}
+                      {noiseItems.length > 0 && (
+                        <div className="as-noise-fold" data-testid={`schema-noise-fold-${gi}`}>
+                          <button
+                            type="button"
+                            className="as-noise-fold-btn"
+                            data-testid={`schema-noise-toggle-${gi}`}
+                            aria-expanded={noiseOpen}
+                            onClick={() =>
+                              setExpandedNoiseGroups((prev) => ({
+                                ...prev,
+                                [noiseKey]: !noiseOpen,
+                              }))
+                            }
+                          >
+                            <span className="as-badge is-noise">已折叠噪音</span>
+                            <span className="as-noise-fold-desc">
+                              隐藏了 {noiseItems.length} 处 Schema 元数据噪音（title / ref / additionalProperties）
+                            </span>
+                            <span className="as-inline-link">
+                              {noiseOpen ? "收起" : "展开查看"}
+                            </span>
+                          </button>
+                          {noiseOpen && (
+                            <div className="as-noise-fold-body">
+                              {noiseItems.map((item) => renderHunk(item.hunk, item.globalIndex))}
+                            </div>
+                          )}
+                        </div>
+                      )}
                     </div>
                   )}
                 </section>
@@ -909,7 +1100,42 @@ export function DiffView({
         </>
       ) : (
         <div className="as-hunks">
-          {activeDiff.hunks.map((hunk, hunkIdx) => renderHunk(hunk, hunkIdx))}
+          {effectiveHunks.map((hunk, hunkIdx) =>
+            hunk.is_metadata_noise ? null : renderHunk(hunk, hunkIdx),
+          )}
+          {noiseHunkCount > 0 && (() => {
+            const noiseKey = `${activeDiff.candidate_id}:ungrouped:noise`;
+            const noiseOpen = Boolean(expandedNoiseGroups[noiseKey]);
+            return (
+              <div className="as-noise-fold" data-testid="schema-noise-fold-0">
+                <button
+                  type="button"
+                  className="as-noise-fold-btn"
+                  data-testid="schema-noise-toggle-0"
+                  aria-expanded={noiseOpen}
+                  onClick={() =>
+                    setExpandedNoiseGroups((prev) => ({
+                      ...prev,
+                      [noiseKey]: !noiseOpen,
+                    }))
+                  }
+                >
+                  <span className="as-badge is-noise">已折叠噪音</span>
+                  <span className="as-noise-fold-desc">
+                    隐藏了 {noiseHunkCount} 处 Schema 元数据噪音（title / ref / additionalProperties）
+                  </span>
+                  <span className="as-inline-link">{noiseOpen ? "收起" : "展开查看"}</span>
+                </button>
+                {noiseOpen && (
+                  <div className="as-noise-fold-body">
+                    {effectiveHunks.map((hunk, hunkIdx) =>
+                      hunk.is_metadata_noise ? renderHunk(hunk, hunkIdx) : null,
+                    )}
+                  </div>
+                )}
+              </div>
+            );
+          })()}
         </div>
       )}
         </>
@@ -936,6 +1162,7 @@ function UnifiedSegmentBlocks({
   lang,
   beforeSegs,
   afterSegs,
+  layoutMode = "merged",
   mono,
   primaryTestIdSide,
   activeAnchor,
@@ -945,12 +1172,89 @@ function UnifiedSegmentBlocks({
   lang: "zh" | "en";
   beforeSegs: InlineSegment[];
   afterSegs: InlineSegment[];
+  layoutMode?: "merged" | "split";
   mono: boolean;
   primaryTestIdSide?: "before" | "after";
   activeAnchor: ComposerAnchor | null;
   onCommentBlock: (side: "before" | "after") => void;
 }) {
+  const [showFullContext, setShowFullContext] = useState(false);
   const isPairedReplace = beforeSegs.length > 0 && afterSegs.length > 0;
+
+  const mergedInfo = useMemo(() => {
+    if (!isPairedReplace || layoutMode !== "merged") return null;
+    const beforeText = beforeSegs.map((s) => s.text).join("");
+    const afterText = afterSegs.map((s) => s.text).join("");
+    const merged = computeMergedInlineDiff(beforeText, afterText);
+    const totalLen = Math.max(beforeText.length, afterText.length, 1);
+    const equalLen = merged
+      .filter((s) => s.kind === "equal")
+      .reduce((acc, s) => acc + s.text.length, 0);
+    if (equalLen / totalLen < 0.2) return null;
+    const trimmed = trimMergedDiffContext(merged, lang === "zh");
+    return { full: merged, trimmed: trimmed.segments, wasTrimmed: trimmed.trimmed };
+  }, [isPairedReplace, layoutMode, beforeSegs, afterSegs, lang]);
+
+  if (mergedInfo) {
+    const segs = showFullContext ? mergedInfo.full : mergedInfo.trimmed;
+    const isSelected = activeAnchor?.hunkId === hunkId && activeAnchor.lang === lang;
+    const testId = primaryTestIdSide
+      ? `open-comment-${hunkId}`
+      : `gutter-comment-${hunkId}-${lang}-after`;
+
+    return (
+      <div className="as-diff-blocks">
+        <div
+          className={`as-diff-block is-merged ${isSelected ? "is-selected" : ""}`}
+          data-testid={`merged-diff-${hunkId}-${lang}`}
+        >
+          <button
+            type="button"
+            className={`as-gutter-btn ${isSelected ? "is-active" : ""}`}
+            data-testid={testId}
+            aria-label="评论此改动块"
+            title="在此处添加评论"
+            onClick={() => onCommentBlock("after")}
+          >
+            <IconPlus />
+          </button>
+          <div
+            className={`as-diff-text ${mono ? "is-mono" : ""}`}
+            data-testid={`diff-text-${hunkId}-${lang}-after`}
+          >
+            {segs.map((seg, i) => {
+              if (seg.kind === "delete") {
+                return (
+                  <del key={i} className="as-word-del is-inline-del">
+                    {mono ? seg.text : renderInlineCode(seg.text)}
+                  </del>
+                );
+              }
+              if (seg.kind === "insert") {
+                return (
+                  <mark key={i} className="as-word-add is-inline-add">
+                    {mono ? seg.text : renderInlineCode(seg.text)}
+                  </mark>
+                );
+              }
+              return <span key={i}>{mono ? seg.text : renderInlineCode(seg.text)}</span>;
+            })}
+            {mergedInfo.wasTrimmed && (
+              <button
+                type="button"
+                className="as-inline-context-toggle"
+                data-testid={`toggle-full-context-${hunkId}-${lang}`}
+                onClick={() => setShowFullContext((v) => !v)}
+              >
+                {showFullContext ? "收起未改上下文" : "展开完整段落"}
+              </button>
+            )}
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   const renderBlock = (side: "before" | "after", segs: InlineSegment[]) => {
     if (segs.length === 0) return null;
     const isSelected =

@@ -4,8 +4,8 @@ use serde_json::{Map, Value, json};
 
 use crate::error::{AssayError, Result};
 use crate::models::{
-    ApiKind, Candidate, CandidatePatch, CanonicalRequest, ResponseSummary, RunMessageItem,
-    ToolCallSummary, UsageSummary,
+    ApiKind, Candidate, CandidatePatch, CanonicalRequest, DecisionAnswerSummary,
+    DecisionProbability, ResponseSummary, RunMessageItem, ToolCallSummary, UsageSummary,
 };
 
 const RESPONSES_PARAM_KEYS: &[&str] = &[
@@ -31,9 +31,31 @@ pub fn normalize_source_json(raw: &Value, source_ref: Option<String>) -> Result<
     // Unwrap nested baseline/request if present (e.g. generic exported envelopes)
     if let Some(inner) = obj.get("request").and_then(Value::as_object)
         && inner.contains_key("model")
-        && (inner.contains_key("input") || inner.contains_key("messages"))
+        && (inner.contains_key("input")
+            || inner.contains_key("messages")
+            || inner.contains_key("questions"))
     {
         return normalize_source_json(&Value::Object(inner.clone()), source_ref);
+    }
+
+    // 0. Direct Decisions API request (`model` + `questions` + (`input` | `state` | `messages`))
+    if obj.contains_key("questions")
+        && obj.contains_key("model")
+        && (obj.contains_key("input") || obj.contains_key("state") || obj.contains_key("messages"))
+    {
+        let model = obj
+            .get("model")
+            .and_then(Value::as_str)
+            .ok_or_else(|| AssayError::Validation("request.model must be a string".to_string()))?
+            .to_string();
+        return Ok(CanonicalRequest {
+            api_kind: ApiKind::Decisions,
+            model,
+            body: raw.clone(),
+            headers: Default::default(),
+            source_ref,
+            source_kind: Some("request".to_string()),
+        });
     }
 
     // 1. Direct OpenAI Responses request
@@ -67,6 +89,56 @@ pub fn normalize_source_json(raw: &Value, source_ref: Option<String>) -> Result<
             headers: Default::default(),
             source_ref,
             source_kind: Some("request".to_string()),
+        });
+    }
+
+    // 2.5. Log export for Decisions API (`object == "decisions"` or `params` is a list of decision questions)
+    let is_decision_log = obj.get("object").and_then(Value::as_str) == Some("decisions")
+        || obj
+            .get("params")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| {
+                !arr.is_empty()
+                    && arr.iter().any(|item| {
+                        item.is_object()
+                            && (item.get("instructions").is_some() || item.get("choices").is_some())
+                    })
+            });
+    if is_decision_log {
+        let model = obj
+            .get("model")
+            .and_then(Value::as_str)
+            .ok_or_else(|| AssayError::Validation("decision log missing model".to_string()))?
+            .to_string();
+        let questions = obj
+            .get("questions")
+            .filter(|v| v.is_array() || v.is_object())
+            .or_else(|| obj.get("params").filter(|v| v.is_array() || v.is_object()))
+            .cloned()
+            .unwrap_or_else(|| Value::Array(Vec::new()));
+        let raw_history = obj
+            .get("responses_input_history")
+            .or_else(|| obj.get("input_history"))
+            .and_then(Value::as_array);
+        let input_items: Vec<Value> = raw_history
+            .map(|hist| hist.iter().map(normalize_decision_input_item).collect())
+            .unwrap_or_default();
+        let mut body = Map::new();
+        body.insert("model".to_string(), Value::String(model.clone()));
+        body.insert("input".to_string(), Value::Array(input_items));
+        body.insert("questions".to_string(), questions);
+        if let Some(meta) = obj.get("metadata")
+            && meta.is_object()
+        {
+            body.insert("metadata".to_string(), meta.clone());
+        }
+        return Ok(CanonicalRequest {
+            api_kind: ApiKind::Decisions,
+            model,
+            body: Value::Object(body),
+            headers: Default::default(),
+            source_ref,
+            source_kind: Some("log".to_string()),
         });
     }
 
@@ -149,9 +221,23 @@ pub fn normalize_source_json(raw: &Value, source_ref: Option<String>) -> Result<
     }
 
     Err(AssayError::Validation(
-        "source JSON must contain (model + input/messages) or (model + responses_input_history/input_history)"
+        "source JSON must contain (model + input/messages/questions) or (model + responses_input_history/input_history)"
             .to_string(),
     ))
+}
+
+fn normalize_decision_input_item(entry: &Value) -> Value {
+    let Some(obj) = entry.as_object() else {
+        return entry.clone();
+    };
+    let mut out = obj.clone();
+    if let Some(Value::String(text)) = obj.get("content") {
+        out.insert(
+            "content".to_string(),
+            json!([{"type": "input_text", "text": text}]),
+        );
+    }
+    Value::Object(out)
 }
 
 pub fn apply_candidate_patch(
@@ -287,7 +373,73 @@ pub fn extract_prompt_text(req: &CanonicalRequest) -> String {
             }
             parts.join("\n\n")
         }
+        ApiKind::Decisions => extract_decision_instructions(&req.body),
     }
+}
+
+fn extract_decision_instructions(body: &Value) -> String {
+    if let Some(arr) = body.get("questions").and_then(Value::as_array) {
+        let items: Vec<(String, String)> = arr
+            .iter()
+            .enumerate()
+            .filter_map(|(i, q)| {
+                let inst = q.get("instructions").and_then(Value::as_str)?;
+                let name = q
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| format!("question_{}", i + 1));
+                Some((name, inst.to_string()))
+            })
+            .collect();
+        return join_decision_instructions(&items);
+    }
+    if let Some(map) = body.get("questions").and_then(Value::as_object) {
+        let items: Vec<(String, String)> = map
+            .iter()
+            .filter_map(|(name, q)| {
+                let inst = q.get("instructions").and_then(Value::as_str)?;
+                Some((name.clone(), inst.to_string()))
+            })
+            .collect();
+        return join_decision_instructions(&items);
+    }
+    body.get("instructions")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string()
+}
+
+fn join_decision_instructions(items: &[(String, String)]) -> String {
+    match items.len() {
+        0 => String::new(),
+        1 => items[0].1.clone(),
+        _ => items
+            .iter()
+            .map(|(name, inst)| format!("### {name}\n{inst}"))
+            .collect::<Vec<_>>()
+            .join("\n\n"),
+    }
+}
+
+fn parse_named_decision_sections(text: &str) -> Vec<(String, String)> {
+    let mut sections: Vec<(String, Vec<&str>)> = Vec::new();
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("### ") {
+            let name = rest.trim();
+            if !name.is_empty() {
+                sections.push((name.to_string(), Vec::new()));
+                continue;
+            }
+        }
+        if let Some((_, body)) = sections.last_mut() {
+            body.push(line);
+        }
+    }
+    sections
+        .into_iter()
+        .map(|(name, lines)| (name, lines.join("\n").trim().to_string()))
+        .collect()
 }
 
 pub fn set_prompt_text(req: &mut CanonicalRequest, text: &str) -> Result<()> {
@@ -317,6 +469,63 @@ pub fn set_prompt_text(req: &mut CanonicalRequest, text: &str) -> Result<()> {
                 }
             } else {
                 arr.insert(0, json!({"role": "system", "content": text}));
+            }
+        }
+        ApiKind::Decisions => {
+            if let Some(questions) = obj.get_mut("questions") {
+                if let Some(arr) = questions.as_array_mut() {
+                    if arr.len() <= 1 {
+                        if let Some(first) = arr.first_mut().and_then(Value::as_object_mut) {
+                            first.insert(
+                                "instructions".to_string(),
+                                Value::String(text.to_string()),
+                            );
+                        } else {
+                            arr.push(
+                                json!({"type": "choice", "name": "decision", "instructions": text}),
+                            );
+                        }
+                    } else {
+                        let parsed = parse_named_decision_sections(text);
+                        if parsed.is_empty() {
+                            if let Some(first) = arr.first_mut().and_then(Value::as_object_mut) {
+                                first.insert(
+                                    "instructions".to_string(),
+                                    Value::String(text.to_string()),
+                                );
+                            }
+                        } else {
+                            for (name, inst) in parsed {
+                                if let Some(target) = arr.iter_mut().find(|q| {
+                                    q.get("name").and_then(Value::as_str) == Some(name.as_str())
+                                }) && let Some(qobj) = target.as_object_mut()
+                                {
+                                    qobj.insert("instructions".to_string(), Value::String(inst));
+                                }
+                            }
+                        }
+                    }
+                } else if let Some(map) = questions.as_object_mut() {
+                    if map.len() <= 1 {
+                        if let Some((_, first)) = map.iter_mut().next()
+                            && let Some(qobj) = first.as_object_mut()
+                        {
+                            qobj.insert(
+                                "instructions".to_string(),
+                                Value::String(text.to_string()),
+                            );
+                        }
+                    } else {
+                        let parsed = parse_named_decision_sections(text);
+                        for (name, inst) in parsed {
+                            if let Some(qobj) = map.get_mut(&name).and_then(Value::as_object_mut) {
+                                qobj.insert("instructions".to_string(), Value::String(inst));
+                            }
+                        }
+                    }
+                }
+            } else {
+                obj.insert("instructions".to_string(), Value::String(text.to_string()));
             }
         }
     }
@@ -375,12 +584,42 @@ fn apply_instructions_replace(req: &mut CanonicalRequest, pairs: &[(String, Stri
                 }
             }
         }
+        ApiKind::Decisions => {
+            if let Some(questions) = req.body.get_mut("questions") {
+                if let Some(arr) = questions.as_array_mut() {
+                    for q in arr.iter_mut() {
+                        if let Some(existing) = q.get("instructions").and_then(Value::as_str)
+                            && let Some(updated) = apply_replacements_to_str(existing, pairs)
+                            && let Some(qobj) = q.as_object_mut()
+                        {
+                            qobj.insert("instructions".to_string(), Value::String(updated));
+                        }
+                    }
+                } else if let Some(map) = questions.as_object_mut() {
+                    for q in map.values_mut() {
+                        if let Some(existing) = q.get("instructions").and_then(Value::as_str)
+                            && let Some(updated) = apply_replacements_to_str(existing, pairs)
+                            && let Some(qobj) = q.as_object_mut()
+                        {
+                            qobj.insert("instructions".to_string(), Value::String(updated));
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
 fn replace_first_user_text(req: &mut CanonicalRequest, text: &str) {
+    if req.api_kind == ApiKind::Decisions
+        && req.body.get("state").is_some_and(Value::is_string)
+        && let Some(obj) = req.body.as_object_mut()
+    {
+        obj.insert("state".to_string(), Value::String(text.to_string()));
+        return;
+    }
     let key = match req.api_kind {
-        ApiKind::Responses => "input",
+        ApiKind::Responses | ApiKind::Decisions => "input",
         ApiKind::Chat => "messages",
     };
     let Some(items) = req.body.get_mut(key).and_then(Value::as_array_mut) else {
@@ -632,8 +871,137 @@ pub fn extract_response_summary(resp: &Value, kind: ApiKind) -> ResponseSummary 
                 }
             }
         }
+        ApiKind::Decisions => {
+            let mut lines = Vec::new();
+            if let Some(arr) = resp.get("answers").and_then(Value::as_array) {
+                for item in arr {
+                    let name = item
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("decision")
+                        .to_string();
+                    let kind = item
+                        .get("type")
+                        .or_else(|| item.get("kind"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("choice")
+                        .to_string();
+                    let choice = item
+                        .get("choice")
+                        .or_else(|| item.get("value"))
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string);
+                    let probability = item.get("probability").and_then(Value::as_f64);
+                    let confidence = item.get("confidence").and_then(Value::as_f64);
+                    let mut probabilities = Vec::new();
+                    if let Some(probs) = item.get("probabilities").and_then(Value::as_array) {
+                        for p in probs {
+                            if let (Some(val), Some(prob)) = (
+                                p.get("value").and_then(Value::as_str),
+                                p.get("probability").and_then(Value::as_f64),
+                            ) {
+                                probabilities.push(DecisionProbability {
+                                    value: val.to_string(),
+                                    probability: prob,
+                                });
+                            }
+                        }
+                    } else if let Some(probs) = item.get("probabilities").and_then(Value::as_object)
+                    {
+                        for (val, prob) in probs {
+                            if let Some(prob_f) = prob.as_f64() {
+                                probabilities.push(DecisionProbability {
+                                    value: val.clone(),
+                                    probability: prob_f,
+                                });
+                            }
+                        }
+                    }
+                    lines.push(format_decision_line(
+                        &name,
+                        choice.as_deref(),
+                        probability,
+                        confidence,
+                        &probabilities,
+                    ));
+                    out.decisions.push(DecisionAnswerSummary {
+                        name,
+                        kind,
+                        choice,
+                        probability,
+                        confidence,
+                        probabilities,
+                    });
+                }
+            } else if let Some(map) = resp.get("answers").and_then(Value::as_object) {
+                for (name, item) in map {
+                    let kind = item
+                        .get("kind")
+                        .or_else(|| item.get("type"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("choice")
+                        .to_string();
+                    let choice = item
+                        .get("value")
+                        .or_else(|| item.get("choice"))
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string);
+                    let probability = item
+                        .get("value")
+                        .or_else(|| item.get("probability"))
+                        .and_then(Value::as_f64);
+                    let confidence = item.get("confidence").and_then(Value::as_f64);
+                    lines.push(format_decision_line(
+                        name,
+                        choice.as_deref(),
+                        probability,
+                        confidence,
+                        &[],
+                    ));
+                    out.decisions.push(DecisionAnswerSummary {
+                        name: name.clone(),
+                        kind,
+                        choice,
+                        probability,
+                        confidence,
+                        probabilities: Vec::new(),
+                    });
+                }
+            }
+            if !out.decisions.is_empty() {
+                out.finish_reason = Some("stop".to_string());
+            }
+            out.text = lines.join("\n");
+        }
     }
     out
+}
+
+fn format_decision_line(
+    name: &str,
+    choice: Option<&str>,
+    probability: Option<f64>,
+    confidence: Option<f64>,
+    probabilities: &[DecisionProbability],
+) -> String {
+    let mut parts = Vec::new();
+    if let Some(c) = choice {
+        if let Some(matched) = probabilities.iter().find(|p| p.value == c) {
+            parts.push(format!("{c} ({:.0}%)", matched.probability * 100.0));
+        } else {
+            parts.push(c.to_string());
+        }
+    } else if let Some(prob) = probability {
+        parts.push(format!("{:.1}%", prob * 100.0));
+    }
+    if let Some(conf) = confidence {
+        parts.push(format!("conf {conf:.2}"));
+    }
+    if parts.is_empty() {
+        name.to_string()
+    } else {
+        format!("{name}: {}", parts.join(", "))
+    }
 }
 
 pub fn extract_run_messages(
@@ -680,8 +1048,111 @@ pub fn extract_run_messages(
                 push_chat_message(&mut items, msg, true);
             }
         }
+        ApiKind::Decisions => {
+            if let Some(arr) = request.get("input").and_then(Value::as_array) {
+                for entry in arr {
+                    push_responses_item(&mut items, entry, false);
+                }
+            } else if let Some(state) = request.get("state").and_then(Value::as_str)
+                && !state.trim().is_empty()
+            {
+                items.push(make_msg(
+                    "user",
+                    None,
+                    None,
+                    pretty_if_json(state),
+                    false,
+                    false,
+                ));
+            }
+            if let Some(q_summary) = summarize_decision_questions(request) {
+                items.push(make_msg(
+                    "decision_question",
+                    None,
+                    None,
+                    q_summary,
+                    false,
+                    false,
+                ));
+            }
+            let summary = extract_response_summary(response, ApiKind::Decisions);
+            if !summary.decisions.is_empty() {
+                for ans in &summary.decisions {
+                    let mut lines = Vec::new();
+                    if let Some(ref c) = ans.choice {
+                        lines.push(format!("choice: {c}"));
+                    }
+                    if let Some(p) = ans.probability {
+                        lines.push(format!("probability: {:.2}%", p * 100.0));
+                    }
+                    if let Some(conf) = ans.confidence {
+                        lines.push(format!("confidence: {conf:.2}"));
+                    }
+                    if !ans.probabilities.is_empty() {
+                        let dist = ans
+                            .probabilities
+                            .iter()
+                            .map(|p| format!("{}: {:.1}%", p.value, p.probability * 100.0))
+                            .collect::<Vec<_>>()
+                            .join(" · ");
+                        lines.push(format!("distribution: {dist}"));
+                    }
+                    items.push(make_msg(
+                        "decision",
+                        Some(ans.name.clone()),
+                        None,
+                        lines.join("\n"),
+                        true,
+                        false,
+                    ));
+                }
+            }
+        }
     }
     items
+}
+
+fn summarize_decision_questions(request: &Value) -> Option<String> {
+    let mut blocks = Vec::new();
+    if let Some(arr) = request.get("questions").and_then(Value::as_array) {
+        for q in arr {
+            let name = q.get("name").and_then(Value::as_str).unwrap_or("decision");
+            let kind = q.get("type").and_then(Value::as_str).unwrap_or("choice");
+            let mut lines = vec![format!("{name} ({kind})")];
+            if let Some(choices) = q.get("choices").and_then(Value::as_array) {
+                for ch in choices {
+                    if let Some(val) = ch.get("value").and_then(Value::as_str) {
+                        let desc = ch
+                            .get("description")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default();
+                        if desc.is_empty() {
+                            lines.push(format!("  - {val}"));
+                        } else {
+                            lines.push(format!("  - {val}: {desc}"));
+                        }
+                    }
+                }
+            }
+            blocks.push(lines.join("\n"));
+        }
+    } else if let Some(map) = request.get("questions").and_then(Value::as_object) {
+        for (name, q) in map {
+            let kind = q.get("kind").and_then(Value::as_str).unwrap_or("choice");
+            let mut lines = vec![format!("{name} ({kind})")];
+            if let Some(criteria) = q.get("criteria").and_then(Value::as_object) {
+                for (val, desc) in criteria {
+                    lines.push(format!("  - {val}: {}", desc.as_str().unwrap_or_default()));
+                }
+            }
+            blocks.push(lines.join("\n"));
+        }
+    }
+    if blocks.is_empty() {
+        None
+    } else {
+        Some(blocks.join("\n\n"))
+    }
 }
 
 fn push_responses_item(items: &mut Vec<RunMessageItem>, entry: &Value, is_output: bool) {
@@ -1139,5 +1610,71 @@ mod tests {
             patched_chat.body["messages"][1]["content"],
             "Current: new step"
         );
+    }
+
+    #[test]
+    fn normalizes_and_patches_decisions_log_and_responses() {
+        let log = json!({
+            "object": "decisions",
+            "model": "decision-v1",
+            "input_history": [{"role": "user", "content": "{\"proposed_tool\":\"read_state\"}"}],
+            "params": [{
+                "type": "choice",
+                "name": "policy_allow",
+                "instructions": "Allow only approved writes.",
+                "choices": [
+                    {"value": "allow", "description": "Within approved scope"},
+                    {"value": "deny", "description": "Outside approved scope"}
+                ]
+            }]
+        });
+        let req = normalize_source_json(&log, Some("log_dec_1".into())).unwrap();
+        assert_eq!(req.api_kind, ApiKind::Decisions);
+        assert_eq!(req.api_kind.default_path(), "/v1/decisions");
+        assert_eq!(extract_prompt_text(&req), "Allow only approved writes.");
+        assert_eq!(
+            req.body["input"][0]["content"][0]["type"],
+            json!("input_text")
+        );
+
+        let patched = apply_candidate_patch(
+            &req,
+            &CandidatePatch {
+                instructions: Some("Allow approved writes and read-only checks.".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            extract_prompt_text(&patched),
+            "Allow approved writes and read-only checks."
+        );
+
+        let resp = json!({
+            "id": "dec_123",
+            "answers": [{
+                "type": "choice",
+                "name": "policy_allow",
+                "choice": "allow",
+                "probabilities": [
+                    {"value": "allow", "probability": 0.61},
+                    {"value": "deny", "probability": 0.39}
+                ],
+                "confidence": 0.22
+            }]
+        });
+        let summary = extract_response_summary(&resp, ApiKind::Decisions);
+        assert_eq!(summary.decisions.len(), 1);
+        assert_eq!(summary.decisions[0].choice.as_deref(), Some("allow"));
+        assert_eq!(summary.decisions[0].probabilities.len(), 2);
+        assert!(summary.text.contains("allow"));
+
+        let msgs = extract_run_messages(&patched.body, &resp, ApiKind::Decisions);
+        assert!(msgs.iter().any(|m| m.role == "user" && !m.is_output));
+        assert!(
+            msgs.iter()
+                .any(|m| m.role == "decision_question" && !m.is_output)
+        );
+        assert!(msgs.iter().any(|m| m.role == "decision" && m.is_output));
     }
 }

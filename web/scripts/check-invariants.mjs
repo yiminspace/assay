@@ -10,6 +10,7 @@ export const ALLOWED_STORAGE_KEYS = new Set([
   "as_lang",
   "as_tab",
   "as_diff_mode",
+  "as_viewed_files",
 ]);
 
 const NAMED_CSS_COLORS = new Set([

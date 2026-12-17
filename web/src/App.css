@@ -2947,3 +2947,619 @@ body,
   border: 1px solid var(--as-border);
   background: var(--bg1);
 }
+
+/* ============================================================================
+   Assay 2.0 Unified Workbench Theme Polish & New Components
+   (100% Voyage semantic tokens, zero literal colors)
+   ========================================================================== */
+
+.vg {
+  --as-radius-card: 12px;
+  --as-radius-sub: 8px;
+  --as-pill-ok-bg: color-mix(in srgb, var(--ok) 15%, transparent);
+  --as-pill-ok-border: color-mix(in srgb, var(--ok) 34%, transparent);
+  --as-pill-acc-bg: color-mix(in srgb, var(--acc) 15%, transparent);
+  --as-pill-acc-border: color-mix(in srgb, var(--acc) 34%, transparent);
+  --as-pill-warn-bg: color-mix(in srgb, var(--warn) 15%, transparent);
+  --as-pill-warn-border: color-mix(in srgb, var(--warn) 34%, transparent);
+  --as-pill-red-bg: color-mix(in srgb, var(--red) 15%, transparent);
+  --as-pill-red-border: color-mix(in srgb, var(--red) 34%, transparent);
+}
+
+.as-topbar {
+  background: var(--bg1);
+  border-bottom: 1px solid var(--as-border);
+  padding: 6px 12px;
+  min-height: 42px;
+  max-height: 46px;
+}
+
+.as-tab-switch {
+  background: var(--bg0);
+  border: 1px solid var(--as-border);
+  border-radius: var(--as-radius-sub);
+  padding: 2px;
+}
+
+.as-tab-btn {
+  border-radius: 6px;
+  transition: background 0.14s ease, color 0.14s ease;
+}
+
+.as-tab-btn.is-active {
+  background: var(--acc);
+  color: var(--acc-ink);
+  font-weight: 600;
+}
+
+/* Elevated card hierarchy for unified overview sections and file groups */
+.as-agg-list {
+  gap: 14px;
+}
+
+.as-agg-section {
+  background: var(--bg1);
+  border: 1px solid var(--as-border);
+  border-radius: var(--as-radius-card);
+  padding: 12px 14px;
+  border-bottom: 1px solid var(--as-border);
+  transition: border-color 0.15s ease;
+}
+
+.as-agg-section:last-child {
+  border-bottom: 1px solid var(--as-border);
+}
+
+.as-agg-section.is-viewed {
+  border-color: color-mix(in srgb, var(--ok) 40%, var(--as-border));
+}
+
+.as-agg-section.is-collapsed {
+  padding-bottom: 10px;
+}
+
+.as-agg-head {
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.as-agg-section.is-collapsed .as-agg-head {
+  margin-bottom: 0;
+}
+
+.as-agg-collapse-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--fg3);
+  border-radius: 6px;
+  cursor: pointer;
+  flex-shrink: 0;
+  padding: 0;
+}
+
+.as-agg-collapse-btn:hover {
+  background: var(--hoverbg);
+  color: var(--fg);
+}
+
+.as-agg-collapse-btn svg {
+  transition: transform 0.15s ease;
+  transform: rotate(-90deg);
+}
+
+.as-agg-collapse-btn.is-open svg {
+  transform: rotate(0deg);
+}
+
+.as-agg-model-tag {
+  font-family: var(--as-mono);
+  font-size: 10.5px;
+  font-weight: 500;
+  padding: 1px 7px;
+  border-radius: var(--r-pill);
+  background: var(--bg0);
+  color: var(--fg3);
+  border: 1px solid var(--as-border);
+  flex-shrink: 0;
+}
+
+.as-agg-model-tag.is-decisions {
+  background: var(--as-pill-acc-bg);
+  color: var(--acc-text);
+  border-color: var(--as-pill-acc-border);
+}
+
+/* Review progress + unified overview controls card */
+.as-agg-toolbar-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 9px 12px;
+  border-radius: var(--as-radius-card);
+  background: var(--bg1);
+  border: 1px solid var(--as-border);
+}
+
+.as-review-progress-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.as-agg-unified-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--as-border);
+}
+
+.as-meta-bar.is-compact-agg {
+  padding-top: 0;
+  margin-bottom: 6px;
+}
+
+.as-topbar-right {
+  flex-shrink: 0;
+}
+
+.as-tree-action-btn.is-active {
+  border-color: var(--as-pill-acc-border);
+  background: var(--as-pill-acc-bg);
+  color: var(--acc-text);
+}
+
+.as-review-progress-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 9px 12px;
+  border-radius: var(--as-radius-card);
+  background: var(--bg1);
+  border: 1px solid var(--as-border);
+}
+
+.as-review-progress-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.as-review-progress-label {
+  font-size: 12px;
+  font-weight: 550;
+  color: var(--fg2);
+}
+
+.as-review-progress-label.is-done {
+  color: var(--ok);
+}
+
+.as-review-progress-track {
+  width: 72px;
+  height: 6px;
+  border-radius: var(--r-pill);
+  background: var(--bg0);
+  border: 1px solid var(--as-border);
+  overflow: hidden;
+  display: inline-flex;
+  flex-shrink: 0;
+}
+
+.as-review-progress-fill {
+  height: 100%;
+  background: var(--ok);
+  transition: width 0.2s ease;
+}
+
+/* Viewed checkbox pill (GitHub PR-style) */
+.as-viewed-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: var(--r-pill);
+  border: 1px solid var(--as-border);
+  background: var(--bg0);
+  color: var(--fg3);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  user-select: none;
+  flex-shrink: 0;
+  transition: border-color 0.14s ease, background 0.14s ease, color 0.14s ease;
+}
+
+.as-viewed-pill:hover {
+  border-color: var(--as-border-strong);
+  color: var(--fg);
+}
+
+.as-viewed-pill input[type="checkbox"] {
+  margin: 0;
+  width: 12px;
+  height: 12px;
+  accent-color: var(--ok);
+  cursor: pointer;
+}
+
+.as-viewed-pill.is-checked {
+  background: var(--as-pill-ok-bg);
+  border-color: var(--as-pill-ok-border);
+  color: var(--ok);
+}
+
+.as-file-jump-pill.is-viewed {
+  border-color: var(--as-pill-ok-border);
+  background: var(--as-pill-ok-bg);
+}
+
+.as-viewed-check {
+  color: var(--ok);
+  font-weight: 700;
+  font-size: 11px;
+}
+
+/* Diff base mode switch (相对基线 vs 基于 vN) */
+.as-diff-mode-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: var(--as-radius-sub);
+  background: var(--bg0);
+  border: 1px solid var(--as-border);
+}
+
+.as-diff-mode-btn {
+  border: 0;
+  background: transparent;
+  color: var(--fg3);
+  font: inherit;
+  font-size: 11px;
+  font-weight: 500;
+  padding: 2px 8px;
+  border-radius: 6px;
+  cursor: pointer;
+  max-width: 180px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  transition: background 0.14s ease, color 0.14s ease;
+}
+
+.as-diff-mode-btn:hover {
+  color: var(--fg);
+}
+
+.as-diff-mode-btn.is-active {
+  background: var(--acc);
+  color: var(--acc-ink);
+  font-weight: 600;
+}
+
+/* File groups & Hunk cards visual elevation */
+.as-file-group {
+  border-radius: var(--as-radius-card);
+  border: 1px solid var(--as-border);
+  background: var(--bg0);
+  overflow: hidden;
+}
+
+.as-file-group.is-viewed {
+  border-color: color-mix(in srgb, var(--ok) 40%, var(--as-border));
+}
+
+.as-file-group-head {
+  background: var(--bg1);
+  padding: 8px 12px;
+}
+
+.as-hunk-card {
+  border-radius: var(--as-radius-sub);
+  border-color: var(--as-border);
+  background: var(--bg1);
+}
+
+.as-badge {
+  border-radius: var(--r-pill);
+}
+
+.as-badge.is-noise {
+  background: var(--as-pill-warn-bg);
+  color: var(--warn);
+  border-color: var(--as-pill-warn-border);
+}
+
+.as-adopted-badge {
+  background: var(--as-pill-ok-bg);
+  border-color: var(--as-pill-ok-border);
+  color: var(--ok);
+}
+
+.as-chip {
+  border-radius: var(--r-pill);
+}
+
+.as-chip.is-active {
+  border-color: var(--as-pill-acc-border);
+  background: var(--as-pill-acc-bg);
+}
+
+/* Schema metadata noise folding card */
+.as-noise-fold {
+  border: 1px dashed var(--as-border-strong);
+  border-radius: var(--as-radius-sub);
+  background: var(--bg1);
+  overflow: hidden;
+}
+
+.as-noise-fold-btn {
+  width: 100%;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  border: 0;
+  background: transparent;
+  color: var(--fg2);
+  padding: 8px 12px;
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+  text-align: left;
+}
+
+.as-noise-fold-btn:hover {
+  background: var(--hoverbg);
+}
+
+.as-noise-fold-desc {
+  flex: 1;
+  min-width: 140px;
+  color: var(--fg3);
+  font-size: 11.5px;
+}
+
+.as-noise-fold-body {
+  padding: 8px 10px 10px;
+  border-top: 1px dashed var(--as-border);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+/* Multi-experiment quick switcher in Runs tab */
+.as-runs-host {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  min-width: 0;
+}
+
+.as-runs-exp-strip {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--as-border);
+  background: var(--bg1);
+  overflow-x: auto;
+  flex-shrink: 0;
+}
+
+.as-runs-exp-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: var(--r-pill);
+  border: 1px solid var(--as-border);
+  background: var(--bg0);
+  color: var(--fg2);
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  max-width: 260px;
+  flex-shrink: 0;
+  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+
+.as-runs-exp-pill:hover {
+  border-color: var(--as-border-strong);
+  color: var(--fg);
+}
+
+.as-runs-exp-pill.is-active {
+  background: var(--acc);
+  border-color: var(--acc);
+  color: var(--acc-ink);
+  font-weight: 600;
+}
+
+.as-runs-exp-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.as-runs-exp-count {
+  font-family: var(--as-mono);
+  font-size: 10.5px;
+  opacity: 0.85;
+  flex-shrink: 0;
+}
+
+/* Native /v1/decisions probability cards inside RunsView Messages */
+.as-decisions-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.as-decision-card {
+  border-radius: var(--as-radius-sub);
+  border: 1px solid var(--as-border);
+  background: var(--bg1);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.as-decision-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.as-decision-name {
+  font-family: var(--as-mono);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--fg);
+}
+
+.as-decision-badges {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.as-decision-conf {
+  font-family: var(--as-mono);
+  font-size: 11px;
+  color: var(--fg3);
+}
+
+.as-decision-bars {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.as-decision-bar-row {
+  display: grid;
+  grid-template-columns: 72px 1fr 40px;
+  align-items: center;
+  gap: 8px;
+  font-family: var(--as-mono);
+  font-size: 11.5px;
+}
+
+.as-decision-val {
+  color: var(--fg3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.as-decision-val.is-chosen {
+  color: var(--fg);
+  font-weight: 600;
+}
+
+.as-decision-track {
+  height: 8px;
+  border-radius: var(--r-pill);
+  background: var(--bg0);
+  border: 1px solid var(--as-border);
+  overflow: hidden;
+  display: block;
+}
+
+.as-decision-fill {
+  display: block;
+  height: 100%;
+  border-radius: var(--r-pill);
+  transition: width 0.2s ease;
+}
+
+.as-decision-fill.is-allow {
+  background: var(--ok);
+}
+
+.as-decision-fill.is-deny {
+  background: var(--red);
+}
+
+.as-decision-pct {
+  text-align: right;
+  color: var(--fg2);
+}
+
+/* Single-card merged inline word-level diff (demo-aligned) */
+.as-diff-block.is-merged {
+  background: var(--bg0);
+  border: 1px solid var(--as-border);
+  border-radius: var(--as-radius-sub);
+  padding: 10px 12px 10px 8px;
+  gap: 8px;
+  align-items: flex-start;
+}
+
+.as-diff-block.is-merged.is-selected {
+  border-color: var(--acc);
+}
+
+.as-diff-block.is-merged .as-diff-text {
+  line-height: 1.7;
+  color: var(--fg2);
+}
+
+del.as-word-del.is-inline-del {
+  background: var(--as-del-word);
+  color: var(--fg);
+  text-decoration: line-through;
+  text-decoration-thickness: 1.5px;
+  opacity: 0.88;
+  border-radius: 3px;
+  padding: 1px 4px;
+  margin: 0 1px;
+}
+
+mark.as-word-add.is-inline-add {
+  background: var(--as-add-word);
+  color: var(--fg);
+  font-weight: 500;
+  border-radius: 3px;
+  padding: 1px 4px;
+  margin: 0 1px;
+}
+
+.as-inline-context-toggle {
+  display: inline-block;
+  margin-left: 8px;
+  border: 1px solid var(--as-border);
+  background: var(--bg1);
+  color: var(--fg3);
+  font: inherit;
+  font-size: 11px;
+  padding: 1px 7px;
+  border-radius: var(--r-pill);
+  cursor: pointer;
+  vertical-align: baseline;
+}
+
+.as-inline-context-toggle:hover {
+  border-color: var(--as-border-strong);
+  color: var(--fg);
+}
