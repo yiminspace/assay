@@ -25,6 +25,7 @@ All notable changes to Assay will be documented in this file.
 - First-class translated diff hunks for textual message and tool-output `body_set` edits (`input.<idx>.*` in Responses API and `messages.<idx>.*` in Chat Completions), automatically resolving tool names from matching `function_call` / `tool_calls` entries and avoiding duplicate hunks for Chat system messages.
 - First-class `--no-change` reverted/unchanged candidates (`assay candidate create --no-change`, auto-inheriting prior `target_file`/`pr_url`) and always-visible candidate tab strips in Diff views, displaying clear `无改动` / `无需落码` badges and baseline-unchanged state cards while keeping earlier revisions inspectable via tabs.
 - Conversation-aligned missing version placeholder tabs (`v2 空`) in Diff and aggregated `全部改动` views when sibling experiments in the same conversation advance to newer `vN` revisions, allowing reviewers to click the missing version tab to inspect its empty state.
+- Disk-first MCP App HTML hot-reload (`ASSAY_MCP_APP_HTML` → `<data_dir>/mcp-app.html` when newer than the running binary → embedded fallback), `Makefile` `build-mcp-ui` / `install-mcp-ui` atomic install targets, and synchronized `mcp-app.html` install/cleanup in `assay self-update` (including `--rollback`).
 
 ### Fixed
 - Support `parent_id` candidate chains for both incremental diffing (`build_candidate_diff_view_against`) and replay patch inheritance (`resolve_candidate_base_request`), showing a `基于 <parent>` badge in the diff header so harness setup candidates can be separated from pure code diffs.

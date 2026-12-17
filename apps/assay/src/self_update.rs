@@ -5,7 +5,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use assay_core::{AssayError, AssayPaths, Result, expand_tilde};
+use assay_core::{AssayError, Result, expand_tilde};
 use clap::Args;
 use serde_json::json;
 
@@ -58,12 +58,13 @@ pub fn resolve_source_dir(explicit: Option<&Path>) -> Result<PathBuf> {
     ))
 }
 
-pub fn run_self_update(args: &SelfUpdateArgs) -> Result<()> {
+pub fn run_self_update(args: &SelfUpdateArgs, data_dir: &Path) -> Result<()> {
     let target = args
         .target
         .as_deref()
         .map(|p| expand_tilde(&p.to_string_lossy()))
         .unwrap_or_else(default_target_bin);
+    let mcp_html_target = data_dir.join("mcp-app.html");
 
     if args.rollback {
         let prev = prev_path(&target);
@@ -74,6 +75,8 @@ pub fn run_self_update(args: &SelfUpdateArgs) -> Result<()> {
             )));
         }
         atomic_replace(&prev, &target)?;
+        // Remove any newer disk mcp-app.html so the rolled-back binary uses its matching embedded UI.
+        let _ = fs::remove_file(&mcp_html_target);
         println!(
             "{}",
             serde_json::to_string_pretty(&json!({
@@ -159,9 +162,6 @@ pub fn run_self_update(args: &SelfUpdateArgs) -> Result<()> {
     }
     atomic_replace(&built, &target)?;
     let built_mcp_html = source.join("web/dist-mcp/index.html");
-    let mcp_html_target = AssayPaths::resolve(None, None)
-        .data_dir
-        .join("mcp-app.html");
     let installed_mcp_html = if built_mcp_html.is_file() {
         atomic_replace_file(&built_mcp_html, &mcp_html_target)?;
         Some(mcp_html_target.display().to_string())
