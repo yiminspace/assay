@@ -1,5 +1,8 @@
+use std::path::PathBuf;
+
 use assay_core::{
-    AdoptionStatus, AssayConfig, AssayError, Result, ReviewComment, ReviewIntent, new_id, now_iso,
+    AdoptionStatus, AssayConfig, AssayError, AssayPaths, Result, ReviewComment, ReviewIntent,
+    new_id, now_iso,
 };
 use assay_store::AssayStore;
 use assay_translate::{queue_experiment_hunks, translate_experiment_now};
@@ -14,11 +17,40 @@ static MCP_APP_HTML: &str = include_str!("../../../web/dist-mcp/index.html");
 pub struct McpServer {
     store: AssayStore,
     config: AssayConfig,
+    mcp_app_html_path: PathBuf,
 }
 
 impl McpServer {
     pub fn new(store: AssayStore, config: AssayConfig) -> Self {
-        Self { store, config }
+        let mcp_app_html_path = AssayPaths::resolve(None, None)
+            .data_dir
+            .join("mcp-app.html");
+        Self {
+            store,
+            config,
+            mcp_app_html_path,
+        }
+    }
+
+    pub fn with_mcp_app_html_path(mut self, path: PathBuf) -> Self {
+        self.mcp_app_html_path = path;
+        self
+    }
+
+    fn resolve_mcp_app_html(&self) -> String {
+        if let Ok(override_path) = std::env::var("ASSAY_MCP_APP_HTML")
+            && !override_path.trim().is_empty()
+            && let Ok(html) = std::fs::read_to_string(override_path.trim())
+            && !html.trim().is_empty()
+        {
+            return html;
+        }
+        if let Ok(html) = std::fs::read_to_string(&self.mcp_app_html_path)
+            && !html.trim().is_empty()
+        {
+            return html;
+        }
+        MCP_APP_HTML.to_string()
     }
 
     pub async fn run_stdio(&self) -> Result<()> {
@@ -133,10 +165,7 @@ impl McpServer {
         if uri != APP_URI {
             return Err(AssayError::NotFound(format!("unknown resource '{uri}'")));
         }
-        let html = std::env::var("ASSAY_MCP_APP_HTML")
-            .ok()
-            .and_then(|p| std::fs::read_to_string(p).ok())
-            .unwrap_or_else(|| MCP_APP_HTML.to_string());
+        let html = self.resolve_mcp_app_html();
         Ok(json!({
             "contents": [
                 {
@@ -911,5 +940,57 @@ mod tests {
             .unwrap();
         assert_eq!(alpha_exps.len(), 1);
         assert_eq!(alpha_exps[0]["id"], exp_alpha);
+    }
+
+    #[tokio::test]
+    async fn read_resource_prefers_disk_mcp_app_html_for_hot_reload() {
+        let dir = std::env::temp_dir().join(format!("assay-mcp-hot-reload-{}", new_id("t")));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = AssayStore::open(dir.join("assay.db")).unwrap();
+        let html_path = dir.join("mcp-app.html");
+        let mcp =
+            McpServer::new(store, AssayConfig::default()).with_mcp_app_html_path(html_path.clone());
+
+        let read_req = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "resources/read",
+            "params": { "uri": APP_URI }
+        });
+
+        let fallback = mcp.handle_request(&read_req).await.unwrap();
+        assert_eq!(
+            fallback["result"]["contents"][0]["text"]
+                .as_str()
+                .unwrap_or_default(),
+            MCP_APP_HTML
+        );
+
+        std::fs::write(&html_path, "<html><body>assay-v1</body></html>").unwrap();
+        let v1 = mcp.handle_request(&read_req).await.unwrap();
+        assert_eq!(
+            v1["result"]["contents"][0]["text"],
+            "<html><body>assay-v1</body></html>"
+        );
+
+        let tmp = dir.join("mcp-app.html.new");
+        std::fs::write(&tmp, "<html><body>assay-v2</body></html>").unwrap();
+        std::fs::rename(&tmp, &html_path).unwrap();
+        let v2 = mcp.handle_request(&read_req).await.unwrap();
+        assert_eq!(
+            v2["result"]["contents"][0]["text"],
+            "<html><body>assay-v2</body></html>"
+        );
+
+        std::fs::write(&html_path, "   \n").unwrap();
+        let empty_fallback = mcp.handle_request(&read_req).await.unwrap();
+        assert_eq!(
+            empty_fallback["result"]["contents"][0]["text"]
+                .as_str()
+                .unwrap_or_default(),
+            MCP_APP_HTML
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

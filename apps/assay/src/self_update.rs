@@ -5,7 +5,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use assay_core::{AssayError, Result, expand_tilde};
+use assay_core::{AssayError, AssayPaths, Result, expand_tilde};
 use clap::Args;
 use serde_json::json;
 
@@ -158,12 +158,23 @@ pub fn run_self_update(args: &SelfUpdateArgs) -> Result<()> {
         )));
     }
     atomic_replace(&built, &target)?;
+    let built_mcp_html = source.join("web/dist-mcp/index.html");
+    let mcp_html_target = AssayPaths::resolve(None, None)
+        .data_dir
+        .join("mcp-app.html");
+    let installed_mcp_html = if built_mcp_html.is_file() {
+        atomic_replace_file(&built_mcp_html, &mcp_html_target)?;
+        Some(mcp_html_target.display().to_string())
+    } else {
+        None
+    };
     println!(
         "{}",
         serde_json::to_string_pretty(&json!({
             "action": "installed",
             "source": built.display().to_string(),
             "target": target.display().to_string(),
+            "mcp_app_html": installed_mcp_html,
             "git_sha": env!("ASSAY_GIT_SHA")
         }))?
     );
@@ -203,6 +214,19 @@ fn atomic_replace(src: &Path, dst: &Path) -> Result<()> {
     if dst.is_file() {
         let _ = fs::copy(dst, prev_path(dst));
     }
+    fs::rename(&tmp, dst)?;
+    Ok(())
+}
+
+fn atomic_replace_file(src: &Path, dst: &Path) -> Result<()> {
+    let parent = dst.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let file_name = dst
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("mcp-app.html");
+    let tmp = parent.join(format!(".{file_name}.tmp.{}", std::process::id()));
+    fs::copy(src, &tmp)?;
     fs::rename(&tmp, dst)?;
     Ok(())
 }

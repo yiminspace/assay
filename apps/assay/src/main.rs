@@ -452,7 +452,8 @@ async fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Commands::Mcp => {
-            let server = McpServer::new(store, config);
+            let server = McpServer::new(store, config)
+                .with_mcp_app_html_path(paths.data_dir.join("mcp-app.html"));
             server.run_stdio().await
         }
         Commands::Update => updater::update_now(),
