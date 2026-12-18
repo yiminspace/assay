@@ -42,3 +42,4 @@ All notable changes to Assay will be documented in this file.
 - Prefer per-hunk note links over candidate-level `rationale` links in Diff hunk headers (and tighten prompt-hunk fallback matching so unrelated tool/code links are not attached to prompt hunks).
 - Tokenize punctuation separately from words (while keeping backtick code spans atomic and smoothing single-char islands) in `compute_inline_segments` so pure clause insertions after a word (e.g. `executor` → `executor, ...`) no longer highlight the unchanged word as deleted.
 - Submit inline Diff review comments on `Enter` (ignoring IME composition) and insert newlines on `Shift+Enter`, preserving multi-line breaks in rendered comment items.
+- Use token-weighted LCS and whitespace-island cleanup for inline diffs (both frontend merged/split views and Rust `compute_inline_segments`) so unchanged English phrases are never broken up by equal-weight matches against isolated spaces.

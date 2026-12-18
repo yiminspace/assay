@@ -1114,6 +1114,29 @@ fn tokenize_inline(text: &str) -> Vec<&str> {
     tokens
 }
 
+const MAX_INLINE_LCS_CELLS: usize = 260_000;
+const INLINE_RUN_OPEN_PENALTY: u32 = 6;
+
+fn is_horizontal_ws(token: &str) -> bool {
+    !token.is_empty() && token.bytes().all(|b| b == b' ' || b == b'\t')
+}
+
+/// Assign semantic match weights so real words, inline code spans, and CJK characters
+/// outweigh isolated whitespace or punctuation tokens, while keeping whitespace positive
+/// so contiguous matched runs keep surrounding spaces.
+fn inline_token_weight(token: &str) -> u32 {
+    if is_horizontal_ws(token) {
+        return 1;
+    }
+    if token == "\n" {
+        return 4;
+    }
+    if token.chars().all(|c| !c.is_alphanumeric() && c != '_') {
+        return 3;
+    }
+    (token.chars().count().clamp(1, 256) as u32).saturating_mul(8)
+}
+
 fn smooth_inline_islands(segs: Vec<InlineSegment>, edit_kind: InlineSegKind) -> Vec<InlineSegment> {
     if segs.len() < 3 {
         return segs;
@@ -1127,7 +1150,7 @@ fn smooth_inline_islands(segs: Vec<InlineSegment>, edit_kind: InlineSegKind) -> 
             && prev_matches
             && next_matches
             && !cur.text.contains('\n')
-            && cur.text.chars().count() <= 1
+            && (cur.text.chars().count() <= 1 || is_horizontal_ws(&cur.text))
         {
             edit_kind
         } else {
@@ -1209,6 +1232,83 @@ pub fn compute_inline_segments(
         }
     } else if mid_b.is_empty() {
         push_seg(&mut left, InlineSegKind::Delete, &mid_a.concat());
+    } else if mid_a.len().saturating_mul(mid_b.len()) <= MAX_INLINE_LCS_CELLS {
+        let n = mid_a.len();
+        let m = mid_b.len();
+        let stride = m + 1;
+        let mut open = vec![0u32; (n + 1) * stride];
+        let mut cont = vec![0u32; (n + 1) * stride];
+        let weights_a: Vec<u32> = mid_a.iter().map(|t| inline_token_weight(t)).collect();
+
+        for i in (0..n).rev() {
+            let row = i * stride;
+            let next_row = (i + 1) * stride;
+            let w = weights_a[i];
+            for j in (0..m).rev() {
+                let down = open[next_row + j];
+                let right_val = open[row + j + 1];
+                let skip = down.max(right_val);
+                if mid_a[i] == mid_b[j] {
+                    let match_cont = w.saturating_add(cont[next_row + j + 1]);
+                    cont[row + j] = match_cont.max(skip);
+                    let match_open = match_cont.saturating_sub(INLINE_RUN_OPEN_PENALTY);
+                    open[row + j] = match_open.max(skip);
+                } else {
+                    open[row + j] = skip;
+                    cont[row + j] = skip;
+                }
+            }
+        }
+
+        let mut i = 0usize;
+        let mut j = 0usize;
+        let mut in_run = false;
+        while i < n && j < m {
+            let skip_down = open[(i + 1) * stride + j];
+            let skip_right = open[i * stride + (j + 1)];
+            let skip = skip_down.max(skip_right);
+
+            if mid_a[i] == mid_b[j] {
+                let match_cont = weights_a[i].saturating_add(cont[(i + 1) * stride + (j + 1)]);
+                if in_run {
+                    if match_cont >= skip {
+                        push_seg(&mut left, InlineSegKind::Equal, mid_a[i]);
+                        push_seg(&mut right, InlineSegKind::Equal, mid_b[j]);
+                        i += 1;
+                        j += 1;
+                        continue;
+                    }
+                    in_run = false;
+                } else if match_cont > INLINE_RUN_OPEN_PENALTY
+                    && match_cont - INLINE_RUN_OPEN_PENALTY >= skip
+                {
+                    push_seg(&mut left, InlineSegKind::Equal, mid_a[i]);
+                    push_seg(&mut right, InlineSegKind::Equal, mid_b[j]);
+                    i += 1;
+                    j += 1;
+                    in_run = true;
+                    continue;
+                }
+            } else {
+                in_run = false;
+            }
+
+            if skip_down >= skip_right {
+                push_seg(&mut left, InlineSegKind::Delete, mid_a[i]);
+                i += 1;
+            } else {
+                push_seg(&mut right, InlineSegKind::Insert, mid_b[j]);
+                j += 1;
+            }
+        }
+        while i < n {
+            push_seg(&mut left, InlineSegKind::Delete, mid_a[i]);
+            i += 1;
+        }
+        while j < m {
+            push_seg(&mut right, InlineSegKind::Insert, mid_b[j]);
+            j += 1;
+        }
     } else {
         let diff = TextDiff::from_slices(mid_a, mid_b);
         for change in diff.iter_all_changes() {
@@ -2070,6 +2170,64 @@ mod tests {
             right
                 .iter()
                 .any(|s| s.kind == InlineSegKind::Insert && s.text == "short concise")
+        );
+    }
+
+    #[test]
+    fn inline_segments_weight_real_phrases_above_isolated_whitespace_tokens() {
+        let before = "- **SocialApp:** view posts here (locating an account or its profile is covered only to find or view posts); like posts;";
+        let after = "- **SocialApp:** search accounts; view profiles; manage lists; view posts here; like posts;";
+        let (left, right) = compute_inline_segments(before, after);
+
+        let left_text: String = left.iter().map(|s| s.text.as_str()).collect();
+        let right_text: String = right.iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(left_text, before);
+        assert_eq!(right_text, after);
+
+        assert!(
+            left.iter()
+                .any(|s| s.kind == InlineSegKind::Equal && s.text.contains("view posts here")),
+            "expected unchanged phrase to stay equal on left, got {left:?}"
+        );
+        assert!(
+            left.iter().any(|s| s.kind == InlineSegKind::Delete
+                && s.text
+                    == " (locating an account or its profile is covered only to find or view posts)"),
+            "expected parenthetical clause to be one clean delete, got {left:?}"
+        );
+        assert!(
+            right.iter().any(|s| s.kind == InlineSegKind::Insert
+                && s.text == "search accounts; view profiles; manage lists; "),
+            "expected inserted prefix clauses to be one clean insert, got {right:?}"
+        );
+    }
+
+    #[test]
+    fn inline_segments_preserve_alignment_on_pure_whitespace_edits() {
+        let before = "  alpha   beta";
+        let after = "  alpha beta";
+        let (left, right) = compute_inline_segments(before, after);
+
+        let left_pairs: Vec<(InlineSegKind, &str)> =
+            left.iter().map(|s| (s.kind, s.text.as_str())).collect();
+        let right_pairs: Vec<(InlineSegKind, &str)> =
+            right.iter().map(|s| (s.kind, s.text.as_str())).collect();
+
+        assert_eq!(
+            left_pairs,
+            vec![
+                (InlineSegKind::Equal, "  alpha"),
+                (InlineSegKind::Delete, "   "),
+                (InlineSegKind::Equal, "beta"),
+            ]
+        );
+        assert_eq!(
+            right_pairs,
+            vec![
+                (InlineSegKind::Equal, "  alpha"),
+                (InlineSegKind::Insert, " "),
+                (InlineSegKind::Equal, "beta"),
+            ]
         );
     }
 
