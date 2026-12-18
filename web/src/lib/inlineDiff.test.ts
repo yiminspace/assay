@@ -79,4 +79,114 @@ describe("computeInlineDiff (CJK char-level + ASCII word-level)", () => {
     expect(segments[0].text.startsWith("……")).toBe(true);
     expect(segments[0].text.length).toBeLessThan(prefix.length);
   });
+
+  it("prefers real English phrases over isolated whitespace matches in merged and split diffs", () => {
+    const before =
+      "- **SocialApp:** search/view posts by keyword/hashtag/account (locating an account or its profile is covered only to find or view posts); like/save/share posts; view Stories;";
+    const after =
+      "- **SocialApp:** search accounts; view profiles; search/view posts by keyword/hashtag/account; like/save/share posts; view Stories;";
+
+    const merged = computeMergedInlineDiff(before, after);
+    const reconstructedBefore = merged
+      .filter((s) => s.kind !== "insert")
+      .map((s) => s.text)
+      .join("");
+    const reconstructedAfter = merged
+      .filter((s) => s.kind !== "delete")
+      .map((s) => s.text)
+      .join("");
+    expect(reconstructedBefore).toBe(before);
+    expect(reconstructedAfter).toBe(after);
+
+    expect(merged).toEqual([
+      { kind: "equal", text: "- **SocialApp:** " },
+      { kind: "insert", text: "search accounts; view profiles; " },
+      { kind: "equal", text: "search/view posts by keyword/hashtag/account" },
+      {
+        kind: "delete",
+        text: " (locating an account or its profile is covered only to find or view posts)",
+      },
+      { kind: "equal", text: "; like/save/share posts; view Stories;" },
+    ]);
+
+    const { beforeSegments, afterSegments } = computeInlineDiff(before, after);
+    expect(beforeSegments.map((s) => s.text).join("")).toBe(before);
+    expect(afterSegments.map((s) => s.text).join("")).toBe(after);
+    expect(
+      beforeSegments.some(
+        (s) => s.kind === "equal" && s.text.includes("search/view posts by keyword/hashtag/account"),
+      ),
+    ).toBe(true);
+    expect(
+      afterSegments.some(
+        (s) => s.kind === "insert" && s.text === "search accounts; view profiles; ",
+      ),
+    ).toBe(true);
+  });
+
+  it("coalesces interleaved whitespace islands inside completely rewritten English phrases", () => {
+    const before = "Rule: Only allow read-only browsing of public feeds.";
+    const after = "Rule: Permit viewing timelines without side effects.";
+
+    const merged = computeMergedInlineDiff(before, after);
+    expect(
+      merged
+        .filter((s) => s.kind !== "insert")
+        .map((s) => s.text)
+        .join(""),
+    ).toBe(before);
+    expect(
+      merged
+        .filter((s) => s.kind !== "delete")
+        .map((s) => s.text)
+        .join(""),
+    ).toBe(after);
+    expect(merged).toEqual([
+      { kind: "equal", text: "Rule: " },
+      { kind: "delete", text: "Only allow read-only browsing of public feeds." },
+      { kind: "insert", text: "Permit viewing timelines without side effects." },
+    ]);
+  });
+
+  it("preserves exact alignment on pure whitespace edits and avoids fragmented punctuation splits", () => {
+    const wsMerged = computeMergedInlineDiff("  alpha   beta", "  alpha beta");
+    expect(wsMerged).toEqual([
+      { kind: "equal", text: "  alpha" },
+      { kind: "delete", text: "   " },
+      { kind: "insert", text: " " },
+      { kind: "equal", text: "beta" },
+    ]);
+
+    const multiWs = computeMergedInlineDiff("a  b  c", "a b c");
+    expect(multiWs).toEqual([
+      { kind: "equal", text: "a" },
+      { kind: "delete", text: "  " },
+      { kind: "insert", text: " " },
+      { kind: "equal", text: "b" },
+      { kind: "delete", text: "  " },
+      { kind: "insert", text: " " },
+      { kind: "equal", text: "c" },
+    ]);
+
+    const listBefore = "like posts; share videos; view stories";
+    const listAfter = "follow users; bookmark reels; view stories";
+    const listMerged = computeMergedInlineDiff(listBefore, listAfter);
+    expect(
+      listMerged
+        .filter((s) => s.kind !== "insert")
+        .map((s) => s.text)
+        .join(""),
+    ).toBe(listBefore);
+    expect(
+      listMerged
+        .filter((s) => s.kind !== "delete")
+        .map((s) => s.text)
+        .join(""),
+    ).toBe(listAfter);
+    expect(listMerged).toEqual([
+      { kind: "delete", text: "like posts; share videos" },
+      { kind: "insert", text: "follow users; bookmark reels" },
+      { kind: "equal", text: "; view stories" },
+    ]);
+  });
 });
