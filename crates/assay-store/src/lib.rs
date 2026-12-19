@@ -844,6 +844,61 @@ impl AssayStore {
         Ok(())
     }
 
+    /// Insert a pending translation entry or update an existing non-ready entry,
+    /// atomically preserving any row that has already transitioned to `ready`
+    /// (and preserving `failed` rows unless `overwrite_failed` is true).
+    pub fn queue_translation_if_not_ready(
+        &self,
+        entry: &TranslationEntry,
+        overwrite_failed: bool,
+    ) -> Result<bool> {
+        let conn = self.conn()?;
+        let sql = if overwrite_failed {
+            "INSERT INTO translation_cache (content_hash, model, before_src, after_src, before_zh, after_zh, status, error, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(content_hash) DO UPDATE SET
+               model = excluded.model,
+               before_src = excluded.before_src,
+               after_src = excluded.after_src,
+               before_zh = excluded.before_zh,
+               after_zh = excluded.after_zh,
+               status = excluded.status,
+               error = excluded.error,
+               updated_at = excluded.updated_at
+             WHERE translation_cache.status != 'ready'"
+        } else {
+            "INSERT INTO translation_cache (content_hash, model, before_src, after_src, before_zh, after_zh, status, error, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(content_hash) DO UPDATE SET
+               model = excluded.model,
+               before_src = excluded.before_src,
+               after_src = excluded.after_src,
+               before_zh = excluded.before_zh,
+               after_zh = excluded.after_zh,
+               status = excluded.status,
+               error = excluded.error,
+               updated_at = excluded.updated_at
+             WHERE translation_cache.status = 'pending'"
+        };
+        let changed = conn
+            .execute(
+                sql,
+                params![
+                    entry.content_hash,
+                    entry.model,
+                    entry.before_src,
+                    entry.after_src,
+                    entry.before_zh,
+                    entry.after_zh,
+                    status_to_str(entry.status),
+                    entry.error,
+                    entry.updated_at,
+                ],
+            )
+            .map_err(sql_err)?;
+        Ok(changed > 0)
+    }
+
     pub fn get_translations_map(
         &self,
         hashes: &[String],
@@ -1450,5 +1505,87 @@ mod tests {
                 .unwrap()
                 .no_change
         );
+    }
+
+    #[test]
+    fn queue_translation_if_not_ready_preserves_ready_and_respects_overwrite_failed() {
+        let dir = tempdir().unwrap();
+        let store = AssayStore::open(dir.path().join("assay.db")).unwrap();
+
+        let pending_entry = |hash: &str| TranslationEntry {
+            content_hash: hash.into(),
+            model: "test-model".into(),
+            before_src: "Old".into(),
+            after_src: "New".into(),
+            before_zh: String::new(),
+            after_zh: String::new(),
+            status: TranslationStatus::Pending,
+            error: None,
+            updated_at: now_iso(),
+        };
+
+        // Brand-new entry is inserted.
+        assert!(
+            store
+                .queue_translation_if_not_ready(&pending_entry("h_ready"), false)
+                .unwrap()
+        );
+
+        // Transition to Ready, then attempt concurrent pending re-queue (both false and true).
+        store
+            .upsert_translation(&TranslationEntry {
+                content_hash: "h_ready".into(),
+                model: "test-model".into(),
+                before_src: "Old".into(),
+                after_src: "New".into(),
+                before_zh: "旧".into(),
+                after_zh: "新".into(),
+                status: TranslationStatus::Ready,
+                error: None,
+                updated_at: now_iso(),
+            })
+            .unwrap();
+        assert!(
+            !store
+                .queue_translation_if_not_ready(&pending_entry("h_ready"), false)
+                .unwrap()
+        );
+        assert!(
+            !store
+                .queue_translation_if_not_ready(&pending_entry("h_ready"), true)
+                .unwrap()
+        );
+        let map = store.get_translations_map(&["h_ready".into()]).unwrap();
+        assert_eq!(map["h_ready"].status, TranslationStatus::Ready);
+        assert_eq!(map["h_ready"].before_zh, "旧");
+        assert_eq!(map["h_ready"].after_zh, "新");
+
+        // Failed row is preserved when overwrite_failed=false, and reset when overwrite_failed=true.
+        store
+            .upsert_translation(&TranslationEntry {
+                content_hash: "h_failed".into(),
+                model: "test-model".into(),
+                before_src: "Old".into(),
+                after_src: "New".into(),
+                before_zh: String::new(),
+                after_zh: String::new(),
+                status: TranslationStatus::Failed,
+                error: Some("boom".into()),
+                updated_at: now_iso(),
+            })
+            .unwrap();
+        assert!(
+            !store
+                .queue_translation_if_not_ready(&pending_entry("h_failed"), false)
+                .unwrap()
+        );
+        assert!(
+            store
+                .queue_translation_if_not_ready(&pending_entry("h_failed"), true)
+                .unwrap()
+        );
+        let map2 = store.get_translations_map(&["h_failed".into()]).unwrap();
+        assert_eq!(map2["h_failed"].status, TranslationStatus::Pending);
+        assert_eq!(map2["h_failed"].error, None);
     }
 }
