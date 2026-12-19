@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -350,9 +350,11 @@ fn is_non_sentence_period(text: &str, dot_idx: usize) -> bool {
         return true;
     }
 
-    let token_start = text[line_start..dot_idx]
-        .rfind(|c: char| c.is_whitespace() || matches!(c, '(' | '[' | '"' | '\'' | '“'))
-        .map_or(line_start, |rel| line_start + rel + 1);
+    let slice = &text[line_start..dot_idx];
+    let token_start = slice
+        .char_indices()
+        .rfind(|&(_, c)| c.is_whitespace() || matches!(c, '(' | '[' | '"' | '\'' | '“'))
+        .map_or(line_start, |(rel, c)| line_start + rel + c.len_utf8());
     let token = &text[token_start..=dot_idx];
     matches!(
         token.to_ascii_lowercase().as_str(),
@@ -623,6 +625,14 @@ pub async fn translate_rows(cfg: &TranslateConfig, rows: &[RowInput]) -> Result<
     translate_rows_in(cfg, rows, &lock_dir).await
 }
 
+async fn resolve_credential_async(cfg: &TranslateConfig, lock_dir: &Path) -> Result<String> {
+    let cfg_clone = cfg.clone();
+    let lock_dir_buf = lock_dir.to_path_buf();
+    tokio::task::spawn_blocking(move || resolve_credential_in(&cfg_clone, &lock_dir_buf))
+        .await
+        .map_err(|e| AssayError::Provider(format!("credential task failed: {e}")))?
+}
+
 async fn translate_rows_in(
     cfg: &TranslateConfig,
     rows: &[RowInput],
@@ -631,12 +641,18 @@ async fn translate_rows_in(
     if rows.is_empty() {
         return Ok(Vec::new());
     }
-    let cfg_clone = cfg.clone();
-    let lock_dir_buf = lock_dir.to_path_buf();
-    let token =
-        tokio::task::spawn_blocking(move || resolve_credential_in(&cfg_clone, &lock_dir_buf))
-            .await
-            .map_err(|e| AssayError::Provider(format!("credential task failed: {e}")))??;
+    let token = resolve_credential_async(cfg, lock_dir).await?;
+    translate_rows_with_token(cfg, &token, rows).await
+}
+
+async fn translate_rows_with_token(
+    cfg: &TranslateConfig,
+    token: &str,
+    rows: &[RowInput],
+) -> Result<Vec<RowOutput>> {
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
 
     let mut sub_rows: Vec<RowInput> = Vec::new();
     let mut plans: Vec<RowPlan> = Vec::with_capacity(rows.len());
@@ -703,7 +719,7 @@ async fn translate_rows_in(
         }
     }
 
-    let translated = translate_sub_rows(cfg, &token, &sub_rows).await?;
+    let translated = translate_sub_rows(cfg, token, &sub_rows).await?;
     let mut results = Vec::with_capacity(rows.len());
     for plan in plans {
         match plan {
@@ -850,74 +866,111 @@ pub async fn translate_experiment_now(
         return Ok(0);
     };
 
-    let detail = store.get_experiment_detail(experiment_id)?;
-    let mut unique: HashMap<String, RowInput> = HashMap::new();
-    for diff in &detail.diffs {
-        let all_hunks = diff
-            .hunks
-            .iter()
-            .chain(diff.baseline_diff.iter().flat_map(|bd| bd.hunks.iter()));
-        for hunk in all_hunks {
-            if hunk.is_metadata_noise {
-                continue;
-            }
-            let needs = match hunk.translation_status {
-                TranslationStatus::Ready => false,
-                TranslationStatus::Pending => true,
-                TranslationStatus::Failed => force_retry_failed,
-            };
-            if needs {
-                unique
-                    .entry(hunk.content_hash.clone())
-                    .or_insert_with(|| RowInput {
+    let mut total_translated = 0usize;
+    let mut attempted: HashSet<String> = HashSet::new();
+    let mut cached_token: Option<String> = None;
+    let mut retry_failed = force_retry_failed;
+
+    loop {
+        let detail = store.get_experiment_detail(experiment_id)?;
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut rows: Vec<RowInput> = Vec::new();
+        for diff in &detail.diffs {
+            let all_hunks = diff
+                .hunks
+                .iter()
+                .chain(diff.baseline_diff.iter().flat_map(|bd| bd.hunks.iter()));
+            for hunk in all_hunks {
+                if hunk.is_metadata_noise || attempted.contains(&hunk.content_hash) {
+                    continue;
+                }
+                let needs = match hunk.translation_status {
+                    TranslationStatus::Ready => false,
+                    TranslationStatus::Pending => true,
+                    TranslationStatus::Failed => retry_failed,
+                };
+                if needs && seen.insert(hunk.content_hash.clone()) {
+                    rows.push(RowInput {
                         id: hunk.content_hash.clone(),
                         before: hunk.before.clone(),
                         after: hunk.after.clone(),
                     });
+                }
             }
         }
+
+        if rows.is_empty() {
+            break;
+        }
+        for row in &rows {
+            attempted.insert(row.id.clone());
+        }
+
+        if cached_token.is_none() {
+            match resolve_credential_async(cfg, &lock_dir).await {
+                Ok(tok) => cached_token = Some(tok),
+                Err(err) => {
+                    mark_rows_failed(store, &cfg.model, &rows, &err.to_string());
+                    return Err(err);
+                }
+            }
+        }
+        let token = cached_token.as_deref().unwrap_or_default();
+
+        // Persist each chunk progressively in display order so large diffs stream
+        // completed hunks to the UI and keep partial progress on transient errors.
+        let batches = chunk_rows(&rows);
+        for (idx, batch) in batches.iter().enumerate() {
+            match translate_rows_with_token(cfg, token, batch).await {
+                Ok(outputs) => {
+                    let now = now_iso();
+                    for (orig, out) in batch.iter().zip(outputs.iter()) {
+                        store.upsert_translation(&TranslationEntry {
+                            content_hash: orig.id.clone(),
+                            model: cfg.model.clone(),
+                            before_src: orig.before.clone(),
+                            after_src: orig.after.clone(),
+                            before_zh: out.before.clone(),
+                            after_zh: out.after.clone(),
+                            status: TranslationStatus::Ready,
+                            error: None,
+                            updated_at: now.clone(),
+                        })?;
+                    }
+                    total_translated += outputs.len();
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    for remaining in &batches[idx..] {
+                        mark_rows_failed(store, &cfg.model, remaining, &msg);
+                    }
+                    return Err(err);
+                }
+            }
+        }
+
+        // Re-check once more under the lock so pending hunks queued by a concurrent
+        // candidate creation are drained instead of left pending after lock release.
+        retry_failed = false;
     }
 
-    if unique.is_empty() {
-        return Ok(0);
-    }
-    let rows: Vec<RowInput> = unique.into_values().collect();
-    match translate_rows_in(cfg, &rows, &lock_dir).await {
-        Ok(outputs) => {
-            let now = now_iso();
-            for (orig, out) in rows.iter().zip(outputs.iter()) {
-                store.upsert_translation(&TranslationEntry {
-                    content_hash: orig.id.clone(),
-                    model: cfg.model.clone(),
-                    before_src: orig.before.clone(),
-                    after_src: orig.after.clone(),
-                    before_zh: out.before.clone(),
-                    after_zh: out.after.clone(),
-                    status: TranslationStatus::Ready,
-                    error: None,
-                    updated_at: now.clone(),
-                })?;
-            }
-            Ok(outputs.len())
-        }
-        Err(err) => {
-            let msg = err.to_string();
-            let now = now_iso();
-            for orig in &rows {
-                let _ = store.upsert_translation(&TranslationEntry {
-                    content_hash: orig.id.clone(),
-                    model: cfg.model.clone(),
-                    before_src: orig.before.clone(),
-                    after_src: orig.after.clone(),
-                    before_zh: String::new(),
-                    after_zh: String::new(),
-                    status: TranslationStatus::Failed,
-                    error: Some(msg.clone()),
-                    updated_at: now.clone(),
-                });
-            }
-            Err(err)
-        }
+    Ok(total_translated)
+}
+
+fn mark_rows_failed(store: &AssayStore, model: &str, rows: &[RowInput], msg: &str) {
+    let now = now_iso();
+    for orig in rows {
+        let _ = store.upsert_translation(&TranslationEntry {
+            content_hash: orig.id.clone(),
+            model: model.to_string(),
+            before_src: orig.before.clone(),
+            after_src: orig.after.clone(),
+            before_zh: String::new(),
+            after_zh: String::new(),
+            status: TranslationStatus::Failed,
+            error: Some(msg.to_string()),
+            updated_at: now.clone(),
+        });
     }
 }
 
@@ -1376,5 +1429,314 @@ mod tests {
             out[0].after,
             "首行说明。\n新增说明行。\n\n  - 共享条目内容，用于验证缩进与空行保留。\n"
         );
+    }
+
+    #[test]
+    fn handles_multibyte_opening_quote_and_whitespace_before_period() {
+        let before = "Return from the inspected Reel under \u{201c}{heading.text}\u{201d} to the results for search_input. \
+            Keep\u{00a0}e.g. \u{3000}item.name intact. Success verifies the original query and results page.";
+        let after = "Return from the inspected Reel under \u{201c}{heading.text}\u{201d} to the search results. \
+            Keep\u{00a0}e.g. \u{3000}item.name intact. Success verifies the original query and results page.";
+
+        let units = split_into_sentence_units(before);
+        assert_eq!(units.len(), 3);
+        assert!(units[0].contains("\u{201c}{heading.text}\u{201d}"));
+        assert!(units[1].contains("e.g."));
+
+        let segs = build_aligned_segments(before, after).expect("should align without panicking");
+        assert!(
+            segs.iter()
+                .any(|s| matches!(s, AlignedSegment::Equal(t) if t.contains("Success verifies")))
+        );
+    }
+
+    #[tokio::test]
+    async fn persists_batches_progressively_and_drains_concurrent_candidates() {
+        use assay_core::{ApiKind, Candidate, CandidatePatch, CanonicalRequest, Experiment};
+        use axum::http::StatusCode;
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tempfile::tempdir;
+
+        let dir = tempdir().unwrap();
+        let store = AssayStore::open(dir.path().join("assay.db")).unwrap();
+        let exp_id = "exp_drain_test".to_string();
+        let make_tools = |prefix: &str, count: usize| -> Value {
+            let items: Vec<Value> = (0..count)
+                .map(|i| {
+                    json!({
+                        "type": "function",
+                        "name": format!("tool_{i:02}"),
+                        "description": format!("{prefix} description for tool {i:02}."),
+                        "parameters": {"type": "object", "properties": {}}
+                    })
+                })
+                .collect();
+            json!(items)
+        };
+        store
+            .insert_experiment(&Experiment {
+                id: exp_id.clone(),
+                title: "Drain test".into(),
+                conversation_id: None,
+                labels: BTreeMap::new(),
+                source: json!({"kind": "file"}),
+                baseline: CanonicalRequest {
+                    api_kind: ApiKind::Responses,
+                    model: "gpt-test".into(),
+                    body: json!({
+                        "model": "gpt-test",
+                        "instructions": "Base instruction.",
+                        "tools": make_tools("Old", 18),
+                        "input": []
+                    }),
+                    headers: BTreeMap::new(),
+                    source_ref: None,
+                    source_kind: Some("file".into()),
+                },
+                created_at: now_iso(),
+                updated_at: now_iso(),
+            })
+            .unwrap();
+        store
+            .insert_candidate(&Candidate {
+                id: "cand_1".into(),
+                experiment_id: exp_id.clone(),
+                label: "v1".into(),
+                parent_id: None,
+                patch: CandidatePatch {
+                    body_set: BTreeMap::from([("tools".into(), make_tools("New", 18))]),
+                    ..Default::default()
+                },
+                rationale: String::new(),
+                created_at: now_iso(),
+            })
+            .unwrap();
+        queue_experiment_hunks(&store, &exp_id, "test-model", false).unwrap();
+
+        // While batch 1 is being translated, insert cand_2 and queue its pending hunk.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_clone = calls.clone();
+        let store_clone = store.clone();
+        let exp_clone = exp_id.clone();
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move |Json(body): Json<Value>| {
+                let calls = calls_clone.clone();
+                let store = store_clone.clone();
+                let exp_id = exp_clone.clone();
+                async move {
+                    let call_idx = calls.fetch_add(1, Ordering::SeqCst);
+                    if call_idx == 0 {
+                        store
+                            .insert_candidate(&Candidate {
+                                id: "cand_2".into(),
+                                experiment_id: exp_id.clone(),
+                                label: "v2".into(),
+                                parent_id: None,
+                                patch: CandidatePatch {
+                                    instructions: Some("Updated instruction.".into()),
+                                    ..Default::default()
+                                },
+                                rationale: String::new(),
+                                created_at: now_iso(),
+                            })
+                            .unwrap();
+                        queue_experiment_hunks(&store, &exp_id, "test-model", false).unwrap();
+                    }
+                    // Fail on the 2nd batch of cand_1? No — test full drain first, then partial failure separately.
+                    let user_content = body["messages"][1]["content"].as_str().unwrap();
+                    let req: Value = serde_json::from_str(user_content).unwrap();
+                    let mut out_rows = Vec::new();
+                    for row in req["rows"].as_array().unwrap() {
+                        let id = row["id"].as_str().unwrap();
+                        let b = row["before"].as_str().unwrap();
+                        let a = row["after"].as_str().unwrap();
+                        out_rows.push(json!({
+                            "id": id,
+                            "before": if b.is_empty() { "" } else { "旧描述" },
+                            "after": if a.is_empty() { "" } else { "新描述" }
+                        }));
+                    }
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "choices": [{
+                                "message": {
+                                    "content": serde_json::to_string(&json!({"rows": out_rows})).unwrap()
+                                }
+                            }]
+                        })),
+                    )
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let cfg = TranslateConfig {
+            base_url: format!("http://{addr}/v1"),
+            model: "test-model".into(),
+            api: "chat".into(),
+            thinking: "disabled".into(),
+            auth: "none".into(),
+            api_key_env: None,
+            credential_command: None,
+            timeout_seconds: 10,
+        };
+
+        let translated = translate_experiment_now(&store, &cfg, &exp_id, false)
+            .await
+            .unwrap();
+        assert_eq!(translated, 19);
+        // 18 rows = 2 batches (16 + 2), plus 1 drained batch for cand_2
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        let detail = store.get_experiment_detail(&exp_id).unwrap();
+        assert!(detail.diffs.iter().all(|d| d.pending_translations == 0));
+        assert!(detail.diffs.iter().all(|d| d.failed_translations == 0));
+    }
+
+    #[tokio::test]
+    async fn preserves_earlier_ready_batches_when_later_batch_fails() {
+        use assay_core::{ApiKind, Candidate, CandidatePatch, CanonicalRequest, Experiment};
+        use axum::http::StatusCode;
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tempfile::tempdir;
+
+        let dir = tempdir().unwrap();
+        let store = AssayStore::open(dir.path().join("assay.db")).unwrap();
+        let exp_id = "exp_partial_fail".to_string();
+        let make_tools = |prefix: &str, count: usize| -> Value {
+            let items: Vec<Value> = (0..count)
+                .map(|i| {
+                    json!({
+                        "type": "function",
+                        "name": format!("tool_{i:02}"),
+                        "description": format!("{prefix} description for tool {i:02}."),
+                        "parameters": {"type": "object", "properties": {}}
+                    })
+                })
+                .collect();
+            json!(items)
+        };
+        store
+            .insert_experiment(&Experiment {
+                id: exp_id.clone(),
+                title: "Partial fail test".into(),
+                conversation_id: None,
+                labels: BTreeMap::new(),
+                source: json!({"kind": "file"}),
+                baseline: CanonicalRequest {
+                    api_kind: ApiKind::Responses,
+                    model: "gpt-test".into(),
+                    body: json!({
+                        "model": "gpt-test",
+                        "instructions": "Base.",
+                        "tools": make_tools("Old", 18),
+                        "input": []
+                    }),
+                    headers: BTreeMap::new(),
+                    source_ref: None,
+                    source_kind: Some("file".into()),
+                },
+                created_at: now_iso(),
+                updated_at: now_iso(),
+            })
+            .unwrap();
+        store
+            .insert_candidate(&Candidate {
+                id: "cand_1".into(),
+                experiment_id: exp_id.clone(),
+                label: "v1".into(),
+                parent_id: None,
+                patch: CandidatePatch {
+                    body_set: BTreeMap::from([("tools".into(), make_tools("New", 18))]),
+                    ..Default::default()
+                },
+                rationale: String::new(),
+                created_at: now_iso(),
+            })
+            .unwrap();
+        queue_experiment_hunks(&store, &exp_id, "test-model", false).unwrap();
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_clone = calls.clone();
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move |Json(body): Json<Value>| {
+                let calls = calls_clone.clone();
+                async move {
+                    if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                        let user_content = body["messages"][1]["content"].as_str().unwrap();
+                        let req: Value = serde_json::from_str(user_content).unwrap();
+                        let out_rows: Vec<Value> = req["rows"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .map(|row| {
+                                json!({
+                                    "id": row["id"].as_str().unwrap(),
+                                    "before": "旧描述",
+                                    "after": "新描述"
+                                })
+                            })
+                            .collect();
+                        (
+                            StatusCode::OK,
+                            Json(json!({
+                                "choices": [{
+                                    "message": {
+                                        "content": serde_json::to_string(&json!({"rows": out_rows})).unwrap()
+                                    }
+                                }]
+                            })),
+                        )
+                    } else {
+                        (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(json!({"error": "transient failure"})),
+                        )
+                    }
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let cfg = TranslateConfig {
+            base_url: format!("http://{addr}/v1"),
+            model: "test-model".into(),
+            api: "chat".into(),
+            thinking: "disabled".into(),
+            auth: "none".into(),
+            api_key_env: None,
+            credential_command: None,
+            timeout_seconds: 10,
+        };
+
+        assert!(
+            translate_experiment_now(&store, &cfg, &exp_id, false)
+                .await
+                .is_err()
+        );
+        let detail = store.get_experiment_detail(&exp_id).unwrap();
+        let diff = &detail.diffs[0];
+        let ready_count = diff
+            .hunks
+            .iter()
+            .filter(|h| h.translation_status == TranslationStatus::Ready)
+            .count();
+        assert_eq!(ready_count, 16);
+        assert_eq!(diff.failed_translations, 2);
+        assert_eq!(diff.pending_translations, 0);
     }
 }
